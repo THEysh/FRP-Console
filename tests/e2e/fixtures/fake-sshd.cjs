@@ -333,8 +333,15 @@ const RULES = [
 const server = new Server({ hostKeys: [hostKey], keepaliveInterval: 0, ident: 'fake-sshd' }, (client) => {
   client.on('error', (e) => console.log(JSON.stringify({ clientError: String((e && e.message) || e) })));
   client.on('authentication', (ctx) => {
-    if (ctx.method === 'password' && ctx.username === USER && ctx.password === PASS) ctx.accept();
-    else ctx.reject(['password']);
+    /* FAKE_SSHD_AUTH_DELAY_MS：给「切换竞态」这类场景制造 SSH 握手窗口——
+     * 认证迟迟不回，客户端的 connect() 就一直挂着，期间切走连接即可复现竞态。 */
+    const delay = Number(process.env.FAKE_SSHD_AUTH_DELAY_MS || 0);
+    const finish = () => {
+      if (ctx.method === 'password' && ctx.username === USER && ctx.password === PASS) ctx.accept();
+      else ctx.reject(['password']);
+    };
+    if (delay > 0) setTimeout(finish, delay);
+    else finish();
   });
   client.on('ready', () => {
     client.on('session', (accept) => {
