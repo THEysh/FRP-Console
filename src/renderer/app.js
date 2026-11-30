@@ -2007,22 +2007,22 @@ async function loadServerFirewall(silent = false) {
   if (S.view === 'server') renderServer(true);
 }
 
-/* 一键配置反代的主流程：遇端口冲突弹窗让用户决定，kill 后递归重跑。 */
+/* 一键配置宿主机 nginx 反代：遇 80/443 被外部网关或其它进程占用时绝不强杀、也不安装宿主机 nginx，
+ * 直接刷新为对应共存指引，避免误伤 1Panel / Caddy / Traefik 等现有线上服务。 */
 async function runNginxSetup() {
   const res = await FRP.serverNginxSetup();
   if (!res || !res.ok) { toastResult(res); return; }
   if (res.data && res.data.conflict) {
-    const choice = await confirmNginxPortConflict(res.data.conflicts || []);
-    if (choice !== 'kill') { await loadServerNginx(true); return; }
-    const freed = await FRP.serverNginxFree();
-    if (!freed || !freed.ok) { toastResult(freed); return; }
-    const after = freed.data && freed.data.after;
-    if (after && (after.port80Conflict || after.port443Conflict)) {
-      toast('error', '端口仍未释放', '终止后 80/443 仍被占用，请手动检查服务器上的服务再重试。');
-      await loadServerNginx(true);
-      return;
-    }
-    return runNginxSetup();
+    const gw = res.data.gatewayName || '其它服务';
+    toast(
+      'warn',
+      `80/443 正由 ${gw} 占用`,
+      res.data.gatewayMode === 'external-gateway'
+        ? '已自动切换为外部网关共存模式（未安装宿主机 nginx，也未终止现有服务）。'
+        : '为保护现有服务不会自动终止 80/443 进程，请手动确认处理或改用 https2http 独立端口。',
+    );
+    await loadServerNginx(true);
+    return;
   }
   if (res.data && res.data.certMissing) {
     toast('warn', '还差一张证书', res.data.message || '请先到「HTTPS 证书」页签发证书');
@@ -2384,23 +2384,35 @@ function nginxCardMarkup() {
     return `<section class="card"><div class="card-head"><div class="ch-icon">${icon('globe')}</div><div class="grow"><h3>HTTPS 域名反代（nginx）</h3><p>检测服务器 nginx，让域名走 80/443、不用带端口。</p></div></div><div class="note warn" style="margin:0 16px 12px">${icon('alert')}<div>${esc(n.error)}</div></div></section>`;
   }
   const installed = !!n.installed;
-  // 真冲突 = 80/443 被「非 nginx」的进程占用。nginx 自己占着 80/443 是正常就绪，
-  // 不能用 port80Free/port443Free（那会把 nginx 自身也算成「被占」）。
   const conflict = !!(n.port80Conflict || n.port443Conflict);
-  /* 只有「80 段 + 443 段都写过」才算 https 真的能用。以前只要 nginx 在跑、端口没被占
-   * 就挂绿「就绪」，于是删掉证书、443 段被摘掉之后，卡片还写着「80/443 可用」，
-   * 用户拿域名用 https 访问却直接被拒——假绿 (1.2.68)。 */
+  const gatewayMode = n.gatewayMode || (conflict ? 'unknown-conflict' : (installed ? 'host-nginx' : 'clean'));
+  const gatewayName = n.gatewayName || [n.port80By, n.port443By].filter(Boolean).join('、') || '外部网关';
+  const externalEnabled = !!n.externalGateway;
+  const frpsHttpPort = Number(n.frpsHttpPort || (S.server.config && S.server.config.summary && S.server.config.summary.vhostHTTPPort) || 0);
   const certsList = Array.isArray(n.certs) ? n.certs : (n.certs ? [n.certs] : []);
   const hasTls = certsList.length > 0;
   const httpsListening = !n.port443Free;
-  /* 体检结论（nginx -t / 悬空证书引用）优先于「就绪」判据：配置都过不了 nginx -t，
-   * 头上还挂绿「就绪」，就等于跟下面的红字自相矛盾（真机故障注入复现）。 */
   const healthState = S.server.nginxHealth || null;
   const healthIssue = !!(healthState && (healthState.testOk === false || Number(healthState.missingCount || 0) > 0));
   let statusBadge;
   let detail;
-  let setupLabel;
-  if (installed && !conflict) {
+  let setupLabel = '';
+  let showNginxSetup = false;
+
+  if (gatewayMode === 'external-gateway') {
+    statusBadge = externalEnabled
+      ? `<span class="badge green"><span class="bdot"></span>${esc(gatewayName)} · 共存已启用</span>`
+      : `<span class="badge amber"><span class="bdot"></span>检测到 ${esc(gatewayName)}</span>`;
+    detail = externalEnabled
+      ? `80/443 由 ${gatewayName} 托管，本控制台不再安装或改动宿主机 nginx，域名按 https://（443）展示与检测。`
+      : `80/443 正由 ${gatewayName} 占用。为保护现有网站，建议直接复用该网关反代到 frps，不要再装宿主机 nginx。`;
+  } else if (gatewayMode === 'unknown-conflict') {
+    const pids = Array.from(new Set([...(n.port80Pids || []), ...(n.port443Pids || [])])).filter(Boolean);
+    const pidText = pids.length ? `（PID: ${pids.join(', ')}）` : '';
+    statusBadge = '<span class="badge amber"><span class="bdot"></span>80/443 被占用</span>';
+    detail = `80/443 正被 ${gatewayName}${pidText} 占用。为避免误伤服务器业务，不会自动终止该进程；请手动确认释放，或改用 frp 原生 https2http（独立端口，不碰 80/443）。`;
+  } else if (gatewayMode === 'host-nginx') {
+    showNginxSetup = true;
     if (n.proxyConfigured && !hasTls) {
       statusBadge = `<span class="badge amber"><span class="bdot"></span>已配 80 · 缺 443 证书</span>`;
       detail = httpsListening
@@ -2408,62 +2420,65 @@ function nginxCardMarkup() {
         : 'frp-console.conf 里没有 ssl 证书段，443 也没有监听：现在域名只能走 http://域名。';
       setupLabel = '配置 HTTPS 反代';
     } else {
-      statusBadge = `<span class="badge green"><span class="bdot"></span>${n.version ? esc(n.version) : 'nginx'} · 就绪</span>`;
+      const labelVer = n.managedBy ? `${n.managedBy} ${n.version || 'nginx'}` : (n.version || 'nginx');
+      statusBadge = `<span class="badge green"><span class="bdot"></span>${esc(labelVer)} · 就绪</span>`;
       detail = hasTls
-        ? 'nginx 已装，80/443 都已配置：域名可直接用 https:// 访问，不用带端口。'
-        : 'nginx 已装，80/443 可用：配置后域名可直接 https:// 访问，不用带端口。';
+        ? '宿主机 nginx 已装，80/443 已配置：域名可直接用 https:// 访问，不用带端口（写入前自动校验，失败回滚）。'
+        : '宿主机 nginx 已装，80/443 可用：追加独立 frp-console.conf 共存，不影响原有站点。';
       setupLabel = '一键配置反代';
     }
-  } else if (installed && conflict) {
-    const by = [n.port80By, n.port443By].filter(Boolean).join('、') || '其它进程';
-    statusBadge = '<span class="badge amber"><span class="bdot"></span>80/443 被占</span>';
-    detail = `80/443 正在被 ${by} 占用（不是 nginx），nginx 无法绑定标准端口。可点「清理占用并配置」终止这些进程后再配置。`;
-    setupLabel = '清理占用并配置';
   } else {
-    statusBadge = '<span class="badge amber"><span class="bdot"></span>未安装</span>';
-    detail = '服务器还没装 nginx。一键配置会自动安装并写好反代规则。';
+    showNginxSetup = true;
+    statusBadge = '<span class="badge amber"><span class="bdot"></span>80/443 空闲 · 未装 nginx</span>';
+    detail = '服务器 80/443 空闲，可一键安装宿主机 nginx 并配置反代；若为国内未备案机器或不想占用 80/443，可直接使用 frp 原生 https2http 独立端口。';
     setupLabel = '安装 nginx 并配置';
   }
-  if (healthIssue && installed && !conflict) {
+
+  if (healthIssue && gatewayMode === 'host-nginx') {
     statusBadge = '<span class="badge red"><span class="bdot"></span>' + (n.version ? esc(n.version) : 'nginx') + ' · 配置异常</span>';
     detail = healthState.testOk === false
       ? 'nginx 当前这份配置过不了 nginx -t：现在还能访问是因为旧进程还在跑，一旦 reload 或重启就会整站起不来。'
       : '配置里有引用不存在的证书文件，reload / 重启 nginx 会失败。详见下方配置体检。';
   }
   const certMissing = n.certMissing;
-  /* 1.2.60 起 detectNginx 会带回 serverNames（数组）与 certs：把「这台服务器的
-   * frp-console.conf 里到底配了哪些域名」直接摊开，用户一眼能看出自己的域名
-   * 在不在里面（以前只笼统显示「反代已就绪」，域名没配也不知道）。 */
   const namesText = Array.isArray(n.serverNames) ? n.serverNames.join('、') : String(n.serverNames || '');
   const certsText = certsList.join('、');
-  /* `n.ok` 服务端从来没给过（nginx:state 只回 detectNginx 的字段），
-   * 所以「反代已就绪」这条提示一直是死代码。改成按「配置在 + 有证书」自己算。 */
-  /* 体检结论优先：nginx -t 失败或引用了不存在的证书时，卡片头不能再挂绿「就绪」——
-   * 那会和下方的红字直接打架（真机复现：上头「1.22.1 · 就绪」，下头「nginx -t 失败…」。 */
-  const ready = !!(n.proxyConfigured && hasTls) && !healthIssue;
-  const configuredNote = (n.proxyConfigured && namesText && !ready)
+  const ready = gatewayMode === 'host-nginx' && !!(n.proxyConfigured && hasTls) && !healthIssue;
+  const configuredNote = (gatewayMode === 'host-nginx' && n.proxyConfigured && namesText && !ready)
     ? `<div class="note" style="margin:0 16px 12px">${icon('globe')}<div><strong>nginx 已配置的域名</strong><br>${esc(namesText)}${certsText ? `<br><span class="field-hint mono">${esc(certsText)}</span>` : ''}<br>你的域名不在这个列表里时，https 访问会落到默认站点（证书不匹配、浏览器会告警）。</div></div>`
     : '';
+  const upstreamAddr = `http://127.0.0.1:${frpsHttpPort || 8080}`;
+  const externalGuideNote = gatewayMode === 'external-gateway'
+    ? `<div class="note ${externalEnabled ? '' : 'warn'}" style="margin:0 16px 12px">${icon(externalEnabled ? 'check' : 'globe')}<div><strong>${esc(gatewayName)} 共存配置指引（零冲突）</strong><br>1. 点击右上角「${externalEnabled ? '已启用共存' : '启用外部网关共存'}」会自动开启 frps HTTP vhost（当前端口：<code>${esc(String(frpsHttpPort || '待开启，默认 8080'))}</code>）。<br>2. 在 ${esc(gatewayName)} 中新增反向代理站点并开启 HTTPS，代理目标填 <code>${esc(upstreamAddr)}</code>（确保透传 <code>Host</code> 头）。${n.dockerNetworkHint ? `<br><span class="field-hint">${esc(n.dockerNetworkHint.replace('<端口>', String(frpsHttpPort || 8080)))}</span>` : ''}<br><div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" type="button" data-act="copy" data-val="${esc(upstreamAddr)}">${icon('copy')}<span>复制上游地址 ${esc(upstreamAddr)}</span></button><button class="btn sm" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>管理 / 签发证书</span></button></div></div></div>`
+    : '';
+
+  const primaryActionBtn = gatewayMode === 'external-gateway'
+    ? `<button class="btn ${externalEnabled ? '' : 'primary'}" type="button" data-act="server.nginx.external" data-enabled="${externalEnabled ? '0' : '1'}" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon(externalEnabled ? 'check' : 'globe')}<span>${S.server.nginxBusy ? '处理中…' : (externalEnabled ? '关闭外部网关标记' : '启用外部网关共存')}</span></button>`
+    : (showNginxSetup
+      ? `<button class="btn primary" type="button" data-act="server.nginx.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('globe')}<span>${S.server.nginxBusy ? '配置中…' : setupLabel}</span></button>`
+      : '');
+
   return `
     <section class="card">
       <div class="card-head">
         <div class="ch-icon">${icon('globe')}</div>
-        <div class="grow"><h3>HTTPS 域名反代（nginx）</h3><p>${esc(detail)}</p></div>
+        <div class="grow"><h3>HTTPS 域名反代（80/443 入口）</h3><p>${esc(detail)}</p></div>
         <div class="page-actions">
           ${statusBadge}
           <button class="btn" type="button" data-act="server.nginx.refresh">${icon('reload')}<span>重新检测</span></button>
-          ${hasTls ? '' : `<button class="btn" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>去签发证书</span></button>`}
-          <button class="btn primary" type="button" data-act="server.nginx.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('globe')}<span>${S.server.nginxBusy ? '配置中…' : setupLabel}</span></button>
+          ${(gatewayMode === 'host-nginx' || gatewayMode === 'clean') && !hasTls ? `<button class="btn" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>去签发证书</span></button>` : ''}
+          ${primaryActionBtn}
         </div>
       </div>
-      ${certMissing
+      ${certMissing && showNginxSetup
         ? `<div class="note warn" style="margin:0 16px 12px">${icon('alert')}<div><strong>还没有可用证书</strong><br>反代需要一张证书来终止 HTTPS。请先到「HTTPS 证书」页签发一张，再回来点「一键配置反代」。</div></div>`
         : ''}
+      ${externalGuideNote}
       ${configuredNote}
       ${ready
-        ? `<div class="note" style="margin:0 16px 12px">${icon('check')}<div><strong>反代已就绪</strong><br>${esc(namesText || '你的域名')} → nginx 80/443${n.frpsHttpPort ? ` → frps HTTP vhost（${esc(String(n.frpsHttpPort))}）` : ' → frps HTTP vhost'}。现在用 <code>https://你的域名</code> 就能访问，不带端口。</div></div>`
+        ? `<div class="note" style="margin:0 16px 12px">${icon('check')}<div><strong>反代已就绪</strong><br>${esc(namesText || '你的域名')} → nginx 80/443${frpsHttpPort ? ` → frps HTTP vhost（${esc(String(frpsHttpPort))}）` : ' → frps HTTP vhost'}。现在用 <code>https://你的域名</code> 就能访问，不带端口。</div></div>`
         : ''}
-      ${installed ? nginxHealthMarkup() : ''}
+      ${gatewayMode === 'host-nginx' ? nginxHealthMarkup() : ''}
     </section>`;
 }
 
@@ -6484,6 +6499,26 @@ async function handleAction(act, dataset, btn) {
         renderServer(true);
         try {
           await runNginxSetup();
+        } finally {
+          S.server.nginxBusy = false;
+          renderServer(true);
+        }
+        break;
+      }
+      case 'server.nginx.external': {
+        if (S.server.nginxBusy) break;
+        const enabled = btn.dataset.enabled === '1';
+        S.server.nginxBusy = true;
+        renderServer(true);
+        try {
+          const res = await FRP.serverNginxExternal({ enabled });
+          if (!res || !res.ok) { toastResult(res); break; }
+          if (enabled) {
+            toast('success', '已启用外部网关共存模式', `frps HTTP vhost 端口 ${res.data.frpsHttpPort || 8080} 已就绪，请在外部网关中将域名反代到 http://127.0.0.1:${res.data.frpsHttpPort || 8080}`);
+          } else {
+            toast('info', '已关闭外部网关标记', '域名地址将按 frps 端口展示');
+          }
+          await loadServerNginx(true);
         } finally {
           S.server.nginxBusy = false;
           renderServer(true);

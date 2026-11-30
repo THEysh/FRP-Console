@@ -86,6 +86,9 @@ function normalizeServerProfile(input = {}) {
     // 以前存成全局开关：多服务器用户切档案后会被上一台的状态污染
     //（比如 lab 无 nginx，http 代理却按 https://域名 显示和探测）。
     nginxProxyEnabled: !!input.nginxProxyEnabled,
+    // 外部网关共存模式（1Panel OpenResty / Caddy / Traefik / NPM 等占着 80/443 时，
+    // 由外部网关提供 443 入口反代到 frps 的 vhostHTTPPort，不安装宿主机 nginx）。
+    externalGateway: !!input.externalGateway,
     // frps 的 vhost 端口同样是「这台服务器」的事实，跟着档案走（0 = 还没读到过）。
     // 以前只存全局 settings.vhostHttpPort：连了 A（8080）再切回 B（28080），
     // B 的 http 代理会按 A 的端口显示和探测，甚至探测到本机同端口的无关服务（假绿）。

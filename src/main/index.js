@@ -5575,39 +5575,60 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     if (!serverSession.connected) return fail('尚未连接服务器');
     try {
       const det = await serverSession.detectNginx();
+      const prof = profileForSession(serverSession);
+      const externalGateway = !!(prof && prof.externalGateway);
+      const frpsHttpPort = Number(
+        (serverConfig && serverConfig.summary && serverConfig.summary.vhostHTTPPort)
+        || (prof && prof.vhostHttpPort)
+        || 0,
+      );
       // 缓存最近一次 nginx 检测：端口矩阵要用 80/443 是否在监听、是否被非 nginx 占用，
       // 又不想为它多跑一轮 SSH（服务器页进来就会先拉一次 nginx 状态）。
-      lastNginxState = { ...det, at: Date.now(), serverHost: serverSession.host };
-      // 同步 nginx 反代状态：frp-console.conf 是否存在，决定 http/https 代理的公网地址要不要带端口。
-      // 状态属于「这台服务器」，写进对应档案。
-      setProfileNginxProxy(profileForSession(serverSession).id, det.proxyConfigured);
-      return ok(det);
+      lastNginxState = { ...det, externalGateway, frpsHttpPort, at: Date.now(), serverHost: serverSession.host };
+      // 同步反代状态：宿主机 frp-console.conf 或用户声明的外部网关（1Panel/Caddy 等），
+      // 决定 http/https 代理的公网地址要不要带端口。
+      setProfileNginxProxy(prof.id, det.proxyConfigured || externalGateway);
+      return ok({ ...det, externalGateway, frpsHttpPort });
     } catch (e) {
       return fail(String((e && e.message) || e));
     }
   });
 
-  /* 一键配置 nginx 反代：检测 →（缺则）安装 → 检查 80/443 冲突 → 找一张生产证书 → 上传 + 写配置 + reload。 */
+  /* 一键配置宿主机 nginx 反代：
+   * 先检查 80/443 归属与冲突 → 确认安全后再决定是否安装 nginx → 匹配证书 → 上传 + 写配置（含 nginx -t 原子回滚）+ reload。 */
   ipcMain.handle('server:nginx-setup', async (event, payload = {}) => {
     if (!serverSession.connected) return fail('尚未连接服务器');
     try {
       let detect = await serverSession.detectNginx();
-      if (!detect.installed) {
-        const install = await serverSession.installNginx();
-        if (!install.ok) return fail(install.error);
-        detect = await serverSession.detectNginx();
-      }
-      // 80/443 被 nginx 之外的程序占用时，nginx 无法绑定标准端口，反代不起作用。
-      // 这里不硬来，返回冲突报告，交给前端弹窗让用户决定「终止占用进程」或「取消」。
+      // 安全边界：先查 80/443 冲突，再决定装不装 nginx！
+      // 避免 1Panel / Caddy / Traefik 等外部网关占着 80/443 时白白安装宿主机 nginx，更不引导强杀。
       if (detect.port80Conflict || detect.port443Conflict) {
         const conflicts = [
           detect.port80Conflict ? { port: 80, by: detect.port80By, pids: detect.port80Pids } : null,
           detect.port443Conflict ? { port: 443, by: detect.port443By, pids: detect.port443Pids } : null,
         ].filter(Boolean);
-        return ok({ conflict: true, conflicts, installed: detect.installed, running: detect.running });
+        return ok({
+          conflict: true,
+          conflicts,
+          gatewayMode: detect.gatewayMode,
+          gatewayName: detect.gatewayName,
+          gatewayKind: detect.gatewayKind,
+          installed: detect.installed,
+          running: detect.running,
+        });
       }
-      const certs = acmeManager.list();
-      const cert = certs.find((c) => c.exists) || null;
+      if (!detect.installed) {
+        const install = await serverSession.installNginx();
+        if (!install.ok) return fail(install.error);
+        detect = await serverSession.detectNginx();
+      }
+      const certs = acmeManager.list().filter((c) => c.exists);
+      const sessionHost = String(serverSession.host || '').toLowerCase();
+      // 优先选择域名归属当前服务器的证书，找不到再回退第一张有效证书
+      const cert = certs.find((c) => {
+        const owners = domainOwners(c.domain);
+        return owners.some((o) => String(o.serverAddr || '').toLowerCase() === sessionHost);
+      }) || certs[0] || null;
       if (!cert) {
         return ok({
           installed: detect.installed,
@@ -5618,6 +5639,44 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       }
       const sync = await syncCertToServerNginx(cert);
       return ok({ installed: detect.installed, running: detect.running, ...sync });
+    } catch (e) {
+      return fail(String((e && e.message) || e));
+    }
+  });
+
+  /* 外部网关共存模式（1Panel OpenResty / Caddy / Traefik / NPM 等）：
+   * 不安装宿主机 nginx、不动 80/443，只自动确保 frps 开启 vhostHTTPPort，并把该服务器标记为「已有外部 443 反代」。 */
+  ipcMain.handle('server:nginx-external', async (event, payload = {}) => {
+    if (!serverSession.connected) return fail('尚未连接服务器');
+    try {
+      const enabled = !!(payload && payload.enabled);
+      const prof = profileForSession(serverSession);
+      let vhost = null;
+      if (enabled) {
+        vhost = await ensureVhostPort('http').catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
+        if (!vhost.ok) {
+          return fail(`开启 frps HTTP vhost 端口失败：${vhost.error || '未知原因'}`);
+        }
+      }
+      const list = serverProfiles();
+      settings = settingsModule.save({
+        servers: list.map((item) => (
+          item.id === prof.id
+            ? { ...item, externalGateway: enabled, nginxProxyEnabled: enabled || !!(lastNginxState && lastNginxState.proxyConfigured) }
+            : item
+        )),
+      });
+      const frpsHttpPort = Number(
+        (vhost && vhost.port)
+        || (serverConfig && serverConfig.summary && serverConfig.summary.vhostHTTPPort)
+        || (prof && prof.vhostHttpPort)
+        || 8080,
+      );
+      if (lastNginxState && lastNginxState.serverHost === serverSession.host) {
+        lastNginxState = { ...lastNginxState, externalGateway: enabled, frpsHttpPort };
+      }
+      pushState();
+      return ok({ enabled, frpsHttpPort, state: serverState() });
     } catch (e) {
       return fail(String((e && e.message) || e));
     }

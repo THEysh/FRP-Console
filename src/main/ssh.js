@@ -1631,13 +1631,21 @@ class ServerSession {
     return Number.isFinite(n) ? n > 0 : null;
   }
 
+  async detectNginxBinary() {
+    const res = await this.exec(
+      'command -v nginx 2>/dev/null || ([ -x /www/server/nginx/sbin/nginx ] && echo /www/server/nginx/sbin/nginx) || true',
+      6000,
+    );
+    return firstLine(res.stdout);
+  }
+
   async detectNginx() {
     if (!this.connected) return { installed: false, error: '尚未连接服务器' };
-    const which = await this.exec('command -v nginx 2>/dev/null || true', 6000);
-    const installed = !!firstLine(which.stdout);
+    const nginxBin = await this.detectNginxBinary();
+    const installed = !!nginxBin;
     let version = '';
     if (installed) {
-      const v = await this.exec('nginx -v 2>&1 | head -n 1 || true', 6000);
+      const v = await this.exec(`${shellQuote(nginxBin)} -v 2>&1 | head -n 1 || true`, 6000);
       /* `nginx -v` 的输出是「nginx version: nginx/1.26.3」，两层前缀都要剥掉，
        * 否则界面写成「nginx/1.26.3 · 就绪」，看起来像版本号写重了。 */
       version = firstLine(`${v.stdout || ''}${v.stderr || ''}`)
@@ -1649,7 +1657,26 @@ class ServerSession {
     const listeners = this.parseListeners(ss.stdout || '');
     const p80 = listeners.filter((l) => l.port === 80);
     const p443 = listeners.filter((l) => l.port === 443);
+    const port80Conflict = p80.some((l) => l.process && !/^nginx$/i.test(l.process));
+    const port443Conflict = p443.some((l) => l.process && !/^nginx$/i.test(l.process));
+    let dockerContainers = [];
+    if (port80Conflict || port443Conflict) {
+      const dps = await this.exec("docker ps --format '{{.Names}}\\t{{.Image}}\\t{{.Ports}}' 2>/dev/null || true", 8000);
+      if (dps.ok && dps.stdout.trim()) {
+        dockerContainers = dps.stdout.split(/\r?\n/).filter(Boolean).map((line) => {
+          const [name = '', image = '', ports = ''] = line.split('\t');
+          return { name: name.trim(), image: image.trim(), ports: ports.trim() };
+        });
+      }
+    }
     const confInfo = await this.detectNginxConfDir();
+    const gateway = classifyGateway({
+      installed,
+      managedBy: confInfo.managedBy,
+      p80,
+      p443,
+      dockerContainers,
+    });
     const confPath = `${confInfo.dir}/frp-console.conf`;
     const proxyConf = await this.exec(`[ -f ${shellQuote(confPath)} ] && echo yes || true`, 6000);
     const proxyConfigured = firstLine(proxyConf.stdout) === 'yes';
@@ -1675,6 +1702,7 @@ class ServerSession {
     }
     return {
       installed,
+      nginxBin,
       version,
       running: p80.length > 0 || p443.length > 0,
       port80By: p80.map((l) => l.process).filter(Boolean).join(', '),
@@ -1684,8 +1712,13 @@ class ServerSession {
       port80Free: p80.length === 0,
       port443Free: p443.length === 0,
       // 80/443 被「非 nginx」的程序占用时才算冲突（nginx 自己占着是正常共存，可继续写 server_name）。
-      port80Conflict: p80.some((l) => l.process && !/nginx/i.test(l.process)),
-      port443Conflict: p443.some((l) => l.process && !/nginx/i.test(l.process)),
+      port80Conflict,
+      port443Conflict,
+      gatewayMode: gateway.mode,
+      gatewayName: gateway.gatewayName,
+      gatewayKind: gateway.gatewayKind,
+      gatewayIsDocker: gateway.isDocker,
+      dockerNetworkHint: gateway.dockerNetworkHint,
       confDir: confInfo.dir,
       managedBy: confInfo.managedBy,
       proxyConfigured,
@@ -2243,9 +2276,12 @@ class ServerSession {
     ].join('\n');
     /* 与已有配置合并：只替换「server_name 命中本次域名」的块，别把同一台机器上
      * 其它域名的 80/443 站点顶掉（1.2.98 之前正是那样，导致别的域名拿到错证书）。 */
-    const current = await this.exec(`cat ${shellQuote(confPath)} 2>/dev/null || true`, 10000);
+    const existed = firstLine((await this.exec(`[ -f ${shellQuote(confPath)} ] && echo yes || true`, 6000)).stdout) === 'yes';
+    const current = existed ? await this.exec(`cat ${shellQuote(confPath)} 2>/dev/null || true`, 10000) : { stdout: '' };
     const domains = String(serverNames || '').split(/\s+/).filter(Boolean);
     const conf = mergeNginxConf(String(current.stdout || ''), { domains, blocks: [block80, block443] });
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    const bak = existed ? await this.nginxBackup(confPath, prefix, stamp) : { ok: false, backup: '' };
     const b64 = Buffer.from(conf, 'utf8').toString('base64');
     const tmp = '/tmp/frp-console-nginx.conf';
     await this.exec(`base64 -d > ${tmp}`, 15000, { stdin: `${b64}\n` });
@@ -2254,6 +2290,24 @@ class ServerSession {
     if (!install.ok) {
       const why = (install.stderr || install.stdout || '权限不足').trim();
       return { ok: false, error: `写入 nginx 配置失败：${why}${explainFsError(why)}` };
+    }
+    /* 原子校验与回滚：写完立即跑 nginx -t，不通过则自动还原旧文件（或删掉新建文件），
+     * 确保绝不会因为坏配置把服务器上原有的 nginx 站点带崩。 */
+    const nginxBin = (await this.detectNginxBinary()) || 'nginx';
+    const test = await this.exec(`${prefix}${shellQuote(nginxBin)} -t 2>&1`, 15000);
+    const testText = `${test.stdout || ''}\n${test.stderr || ''}`.trim();
+    const testOk = /syntax is ok|test is successful/i.test(testText) && !/\[emerg\]|\[error\]/i.test(testText);
+    if (!testOk) {
+      if (existed && bak.ok && bak.backup) {
+        await this.exec(`${prefix}cp -p ${shellQuote(bak.backup)} ${shellQuote(confPath)} 2>/dev/null || true`, 8000);
+      } else if (!existed) {
+        await this.exec(`${prefix}rm -f ${shellQuote(confPath)} 2>/dev/null || true`, 8000);
+      }
+      return {
+        ok: false,
+        rolledBack: true,
+        error: `nginx 配置校验未通过，已自动回滚（未影响现有站点）：${testText.split('\n').slice(0, 3).join(' ')}`,
+      };
     }
     return { ok: true, confPath, content: conf, mergedDomains: domains };
   }
@@ -2266,7 +2320,8 @@ class ServerSession {
     if (!this.connected) return { ok: false, error: '尚未连接服务器' };
     const sudo = await this.detectSudo();
     const prefix = sudo.ok ? sudo.prefix : '';
-    const test = await this.exec(`${prefix}nginx -t 2>&1`, 20000);
+    const nginxBin = (await this.detectNginxBinary()) || 'nginx';
+    const test = await this.exec(`${prefix}${shellQuote(nginxBin)} -t 2>&1`, 20000);
     const testText = `${test.stdout || ''}\n${test.stderr || ''}`.trim();
     const testOk = /syntax is ok|test is successful/i.test(testText) && !/\[emerg\]|\[error\]/i.test(testText);
 
@@ -2856,6 +2911,122 @@ class ServerSession {
   }
 }
 
+/* 按 80/443 监听进程与 Docker 容器，把服务器精确归为 4 类网关状态：
+ *   - clean            : 80/443 空闲且未装宿主机 nginx（可安全自动安装）
+ *   - host-nginx       : 宿主机原生 nginx 或宝塔 nginx（可安全追加 frp-console.conf 共存）
+ *   - external-gateway : 1Panel OpenResty / NPM / Caddy / Traefik / Apache / Docker 网关（走外部网关共存模式，不装 nginx、不强杀）
+ *   - unknown-conflict : 其它非 Web 进程占用 80/443（只提示进程名与 PID，不提供一键强杀） */
+function classifyGateway({ installed = false, managedBy = '', p80 = [], p443 = [], dockerContainers = [] } = {}) {
+  const allListeners = [...(p80 || []), ...(p443 || [])];
+  const nonNginx = allListeners.filter((l) => l && l.process && !/^nginx$/i.test(l.process));
+  if (nonNginx.length > 0) {
+    const procs = Array.from(new Set(nonNginx.map((l) => String(l.process || '').trim()).filter(Boolean)));
+    const procBlob = procs.join(' ').toLowerCase();
+    const isDockerProc = /docker-proxy|containerd|podman|rootlesskit/i.test(procBlob);
+
+    const webContainers = (dockerContainers || []).filter((c) => {
+      const ports = String(c.ports || '');
+      const text = `${c.name || ''} ${c.image || ''}`.toLowerCase();
+      return /(:80->|:443->|0\.0\.0\.0:80\b|0\.0\.0\.0:443\b|\[::\]:80\b|\[::\]:443\b)/.test(ports)
+        || /1panel.*openresty|openresty|nginx-proxy-manager|caddy|traefik/.test(text);
+    });
+    const matchContainer = (re) => webContainers.find((c) => re.test(`${c.name || ''} ${c.image || ''}`));
+
+    const c1Panel = matchContainer(/1panel.*openresty|1panel-openresty/i);
+    if (c1Panel) {
+      return {
+        mode: 'external-gateway',
+        gatewayName: '1Panel OpenResty',
+        gatewayKind: '1panel',
+        isDocker: true,
+        dockerNetworkHint: '1Panel 默认使用 host 网络，反代目标直接填 http://127.0.0.1:<端口> 即可',
+      };
+    }
+    const cNpm = matchContainer(/nginx-proxy-manager|jc21/i);
+    if (cNpm) {
+      return {
+        mode: 'external-gateway',
+        gatewayName: 'Nginx Proxy Manager',
+        gatewayKind: 'npm',
+        isDocker: true,
+        dockerNetworkHint: 'Docker 桥接容器内请填写宿主机网关（如 172.17.0.1:<端口> 或宿主机内网 IP）',
+      };
+    }
+    const cTraefik = matchContainer(/traefik/i);
+    if (cTraefik || /\btraefik\b/i.test(procBlob)) {
+      return {
+        mode: 'external-gateway',
+        gatewayName: 'Traefik',
+        gatewayKind: 'traefik',
+        isDocker: !!cTraefik || isDockerProc,
+        dockerNetworkHint: (cTraefik || isDockerProc) ? '若 Traefik 在 Docker 桥接网络中，上游地址请使用宿主机网关 IP（如 172.17.0.1:<端口>）' : '',
+      };
+    }
+    const cCaddy = matchContainer(/caddy/i);
+    if (cCaddy || /\bcaddy\b/i.test(procBlob)) {
+      return {
+        mode: 'external-gateway',
+        gatewayName: 'Caddy',
+        gatewayKind: 'caddy',
+        isDocker: !!cCaddy || isDockerProc,
+        dockerNetworkHint: (cCaddy || isDockerProc) ? '若 Caddy 在 Docker 桥接网络中，上游地址请使用宿主机网关 IP（如 172.17.0.1:<端口>）' : '',
+      };
+    }
+    const cOpenResty = matchContainer(/openresty/i);
+    if (cOpenResty || /\bopenresty\b/i.test(procBlob)) {
+      return {
+        mode: 'external-gateway',
+        gatewayName: 'OpenResty',
+        gatewayKind: 'openresty',
+        isDocker: !!cOpenResty || isDockerProc,
+        dockerNetworkHint: (cOpenResty || isDockerProc) ? '容器为 host 网络时填 http://127.0.0.1:<端口>，桥接网络填 172.17.0.1:<端口>' : '',
+      };
+    }
+    if (/\b(apache2|httpd)\b/i.test(procBlob) || matchContainer(/httpd|apache/i)) {
+      return {
+        mode: 'external-gateway',
+        gatewayName: 'Apache',
+        gatewayKind: 'apache',
+        isDocker: isDockerProc,
+        dockerNetworkHint: '',
+      };
+    }
+    if (isDockerProc || webContainers.length > 0) {
+      const hitName = webContainers[0] ? webContainers[0].name : '';
+      return {
+        mode: 'external-gateway',
+        gatewayName: hitName ? `Docker 网关（${hitName}）` : 'Docker 容器网关',
+        gatewayKind: 'docker',
+        isDocker: true,
+        dockerNetworkHint: 'host 网络容器填 http://127.0.0.1:<端口>，桥接容器填宿主机网关 IP（如 172.17.0.1:<端口>）',
+      };
+    }
+    return {
+      mode: 'unknown-conflict',
+      gatewayName: procs.join('、') || '其它进程',
+      gatewayKind: 'unknown',
+      isDocker: false,
+      dockerNetworkHint: '',
+    };
+  }
+  if (installed) {
+    return {
+      mode: 'host-nginx',
+      gatewayName: managedBy ? `${managedBy} nginx` : 'nginx',
+      gatewayKind: 'nginx',
+      isDocker: false,
+      dockerNetworkHint: '',
+    };
+  }
+  return {
+    mode: 'clean',
+    gatewayName: '',
+    gatewayKind: 'none',
+    isDocker: false,
+    dockerNetworkHint: '',
+  };
+}
+
 /* 判断 journalctl 输出是否包含真实日志行（过滤 `-- No entries --` / `-- Logs begin ...` 等占位提示）。 */
 function hasRealJournalOutput(text) {
   const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -2961,4 +3132,4 @@ function explainFsError(text) {
 }
 module.exports = {
   explainFsError,
-  explainServiceError, shellQuote, validNginxConfPath, ServerSession, parseServiceUnits, rankServiceUnits, parsePortInput, removeServerBlocks, ufwAllowsPort, parseCertRefs, parseMissingPaths, mergeNginxConf, nginxServerBlockSpans, maskedUnitFromUnitFiles, pickFailureLine, hasRealJournalOutput };
+  explainServiceError, shellQuote, validNginxConfPath, ServerSession, parseServiceUnits, rankServiceUnits, parsePortInput, removeServerBlocks, ufwAllowsPort, parseCertRefs, parseMissingPaths, mergeNginxConf, nginxServerBlockSpans, maskedUnitFromUnitFiles, pickFailureLine, hasRealJournalOutput, classifyGateway };
