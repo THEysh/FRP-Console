@@ -551,6 +551,14 @@ class FrpcManager extends EventEmitter {
       /* ignore */
     }
     await sleep(300);
+    if (this.isChildAlive && process.platform !== 'win32') {
+      try {
+        this.child.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+      await sleep(150);
+    }
     // 进程居然还活着，说明这次没停成，别把“主动停止”的标记留给下一次真正的崩溃。
     if (this.isChildAlive) this.stopping = false;
     this.apiOk = false;

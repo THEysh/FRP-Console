@@ -42,7 +42,7 @@ function releaseUrl(arch) {
 }
 
 function checksumsUrl() {
-  const base = `https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_${FRP_VERSION}_checksums.txt`;
+  const base = `https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_sha256_checksums.txt`;
   const mirror = mirrorPrefix();
   return mirror ? `${mirror}/${base}` : base;
 }

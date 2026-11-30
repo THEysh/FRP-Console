@@ -2,11 +2,125 @@
 
 const { execFileP, powershell } = require('./util');
 
+function normalizeHost(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s === '*') return '0.0.0.0';
+  if (s === '[::]') return '::';
+  if (s.startsWith('[') && s.endsWith(']')) return s.slice(1, -1);
+  // ss 有时输出 127.0.0.53%lo 或 fe80::1%eth0，去掉接口后缀
+  return s.replace(/%[^%]+$/, '');
+}
+
+function addEntry(entries, { port, host, pid = 0, name = '' }) {
+  if (!port || !Number.isInteger(port) || port < 1 || port > 65535) return;
+  const cleanHost = normalizeHost(host);
+  if (!entries.has(port)) {
+    entries.set(port, { port, hosts: new Set(), pid: pid || 0, name: name || '' });
+  }
+  const item = entries.get(port);
+  item.hosts.add(cleanHost);
+  if (!item.pid && pid) item.pid = pid;
+  if (!item.name && name) item.name = name;
+}
+
+/* 解析 Linux `ss -tlnp` 输出：
+ *   LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:(("node",pid=1234,fd=18))
+ *   LISTEN 0 128 [::]:443 [::]:* users:(("nginx",pid=567,fd=6)) */
+function parseLinuxSs(stdout) {
+  const entries = new Map();
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || /^State\b/i.test(trimmed)) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 4) continue;
+    // ss -tlnp: State Recv-Q Send-Q Local Peer [Process]
+    const local = parts[3];
+    const m = /^(.*):(\d+)$/.exec(local);
+    if (!m) continue;
+    const port = Number(m[2]);
+    const host = m[1];
+    const rest = parts.slice(5).join(' ');
+    const pm = /\(\("([^"]+)",pid=(\d+)/.exec(rest);
+    addEntry(entries, { port, host, pid: pm ? Number(pm[2]) : 0, name: pm ? pm[1] : '' });
+  }
+  return entries;
+}
+
+/* 解析 macOS / Linux `lsof -iTCP -sTCP:LISTEN -nP -F pcn` 输出：
+ *   p1234
+ *   cnode
+ *   n127.0.0.1:3000
+ *   n*:8080 */
+function parseUnixLsof(stdout) {
+  const entries = new Map();
+  let curPid = 0;
+  let curName = '';
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    if (!line) continue;
+    const tag = line[0];
+    const val = line.slice(1);
+    if (tag === 'p') {
+      curPid = Number(val) || 0;
+      curName = '';
+    } else if (tag === 'c') {
+      curName = val.trim();
+    } else if (tag === 'n') {
+      // 可能带 "(LISTEN)" 后缀
+      const addr = val.replace(/\s*\([^)]*\)\s*$/, '').trim();
+      const m = /^(.*):(\d+)$/.exec(addr);
+      if (!m) continue;
+      addEntry(entries, { port: Number(m[2]), host: m[1], pid: curPid, name: curName });
+    }
+  }
+  return entries;
+}
+
+function finalizeListeners(entries, pidToName, processError = '') {
+  const listeners = [...entries.values()].map((item) => {
+    const hosts = [...item.hosts].sort();
+    const scopes = [...new Set(hosts.map(classifyHost))].sort((a, b) => scopeRank(b) - scopeRank(a));
+    return {
+      port: item.port,
+      pid: item.pid,
+      process: item.name || (pidToName && pidToName.get(item.pid)) || '',
+      risk: riskOfPort(item.port),
+      hosts,
+      address: hosts.join(', '),
+      loopbackOnly: hosts.every((h) => /^(127\.0\.0\.1|::1)$/.test(h)),
+      scopes,
+      scope: scopes[0] || 'other',
+    };
+  });
+  listeners.sort((a, b) => a.port - b.port);
+  return { ok: true, listeners, processError };
+}
+
 /**
  * 列出本机 TCP 监听端口。
  * 结果同时带上进程名与监听地址，前端可直接用于“一键发布代理”。
  */
 async function listListeners() {
+  if (process.platform === 'linux') {
+    const ss = await execFileP('ss', ['-tlnp'], { timeout: 15000 });
+    if (ss.ok) {
+      const entries = parseLinuxSs(ss.stdout);
+      const missing = [...entries.values()].filter((i) => !i.name).length;
+      const hint = missing && missing === entries.size
+        ? '当前权限下无法读取全部进程名（仅显示当前用户进程）'
+        : '';
+      return finalizeListeners(entries, null, hint);
+    }
+    const lsof = await execFileP('lsof', ['-iTCP', '-sTCP:LISTEN', '-nP', '-F', 'pcn'], { timeout: 15000 });
+    if (lsof.ok || lsof.stdout) return finalizeListeners(parseUnixLsof(lsof.stdout), null, '');
+    return { ok: false, error: '无法读取本机端口列表（需要 ss 或 lsof）', listeners: [] };
+  }
+
+  if (process.platform === 'darwin') {
+    const lsof = await execFileP('lsof', ['-iTCP', '-sTCP:LISTEN', '-nP', '-F', 'pcn'], { timeout: 15000 });
+    if (lsof.ok || lsof.stdout) return finalizeListeners(parseUnixLsof(lsof.stdout), null, '');
+    return { ok: false, error: '无法读取本机端口列表（lsof 不可用）', listeners: [] };
+  }
+
   const netstat = await execFileP('netstat.exe', ['-ano', '-p', 'tcp'], { timeout: 15000 });
   if (!netstat.ok) return { ok: false, error: '无法读取本机端口列表', listeners: [] };
 
@@ -41,23 +155,7 @@ async function listListeners() {
     ? `${missing.length} / ${pids.length} 个端口的进程名读不出来（权限不足时常见；以管理员身份运行可看到全部）`
     : '';
 
-  const listeners = [...entries.values()].map((item) => {
-    const hosts = [...item.hosts].sort();
-    const scopes = [...new Set(hosts.map(classifyHost))].sort((a, b) => scopeRank(b) - scopeRank(a));
-    return {
-      port: item.port,
-      pid: item.pid,
-      process: pidToName.get(item.pid) || '',
-      risk: riskOfPort(item.port),
-      hosts,
-      address: hosts.join(', '),
-      loopbackOnly: hosts.every((h) => /^(127\.0\.0\.1|::1)$/.test(h)),
-      scopes,
-      scope: scopes[0] || 'other',
-    };
-  });
-  listeners.sort((a, b) => a.port - b.port);
-  return { ok: true, listeners, processError: coverageError || processError };
+  return finalizeListeners(entries, pidToName, coverageError || processError);
 }
 
 /* 这些端口一旦直接发布到公网，等于把本机的高危服务（文件共享、远程桌面、数据库）
@@ -143,4 +241,4 @@ async function processNames() {
   return { names, error: names.size ? '' : `读不到进程名：${psError.join('；')}` };
 }
 
-module.exports = { listListeners, classifyHost, riskOfPort };
+module.exports = { listListeners, classifyHost, riskOfPort, parseLinuxSs, parseUnixLsof };

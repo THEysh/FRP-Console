@@ -794,6 +794,11 @@ const loginItemCache = {
   pending: null,
 };
 
+function linuxAutostartPath() {
+  const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  return path.join(base, 'autostart', 'frp-console.desktop');
+}
+
 async function refreshLoginItemSnapshotAsync({ force = false, notifyChange = false } = {}) {
   const now = Date.now();
   if (!force && loginItemCache.at && now - loginItemCache.at < LOGIN_ITEM_CACHE_TTL_MS) {
@@ -802,7 +807,10 @@ async function refreshLoginItemSnapshotAsync({ force = false, notifyChange = fal
   if (loginItemCache.pending) return loginItemCache.pending;
   loginItemCache.pending = (async () => {
     let next;
-    if (process.platform !== 'win32') {
+    if (process.platform === 'linux') {
+      const on = fs.existsSync(linuxAutostartPath());
+      next = { registered: on, enabled: on, blocked: false, error: '' };
+    } else if (process.platform !== 'win32') {
       try {
         const result = app.getLoginItemSettings();
         const on = !!result.openAtLogin;
@@ -894,6 +902,32 @@ async function writeStartupShortcut(enabled) {
 }
 
 async function applyLaunchAtLogin(enabled) {
+  if (process.platform === 'linux') {
+    const desktopFile = linuxAutostartPath();
+    try {
+      if (enabled) {
+        const execTarget = process.env.APPIMAGE || process.execPath;
+        fs.mkdirSync(path.dirname(desktopFile), { recursive: true });
+        const content = [
+          '[Desktop Entry]',
+          'Type=Application',
+          'Name=FRP Console',
+          `Exec="${execTarget.replace(/"/g, '\\"')}"`,
+          'Hidden=false',
+          'NoDisplay=false',
+          'X-GNOME-Autostart-enabled=true',
+          '',
+        ].join('\n');
+        fs.writeFileSync(desktopFile, content, 'utf8');
+      } else if (fs.existsSync(desktopFile)) {
+        fs.unlinkSync(desktopFile);
+      }
+      const on = (await refreshLoginItemSnapshotAsync({ force: true })).enabled;
+      return { ok: on === !!enabled, actual: on };
+    } catch (e) {
+      return { ok: false, error: `写入开机启动项失败：${e.message || e}` };
+    }
+  }
   if (process.platform !== 'win32') {
     try {
       app.setLoginItemSettings({ openAtLogin: !!enabled });
@@ -905,7 +939,7 @@ async function applyLaunchAtLogin(enabled) {
     return {
       ok: false,
       actual: on,
-      error: '系统拒绝了开机启动设置（可能被组策略或安全软件拦截），可以改用 shell:startup 文件夹里的快捷方式',
+      error: '系统拒绝了开机启动设置，请在系统「登录项」中手动检查权限',
     };
   }
 
@@ -3898,8 +3932,10 @@ function registerIpc() {
     const filters =
       kind === 'config'
         ? [{ name: 'FRP 配置', extensions: ['toml', 'yaml', 'yml', 'json'] }]
-        : [{ name: '可执行文件', extensions: ['exe'] }];
-    const title = kind === 'config' ? '选择 frpc 配置文件' : '选择 frpc.exe';
+        : (process.platform === 'win32' ? [{ name: '可执行文件', extensions: ['exe'] }] : undefined);
+    const title = kind === 'config'
+      ? '选择 frpc 配置文件'
+      : (process.platform === 'win32' ? '选择 frpc.exe' : '选择 frpc 可执行文件');
     const result = await dialog.showOpenDialog(win, { title, properties: ['openFile'], filters });
     if (result.canceled || !result.filePaths.length) return ok({ canceled: true });
     const file = result.filePaths[0];
@@ -7742,41 +7778,43 @@ async function prepareUpdateInstall() {
     // eslint-disable-next-line no-console
     console.log(`[update] 升级前已停止连接 ${id}`);
   }
-  // 2) 兜底：更新时绝不能留任何 frpc.exe 进程在跑。它会锁住安装目录里的
+  // 2) Windows 兜底：更新时绝不能留任何 frpc.exe 进程在跑。它会锁住安装目录里的
   //    内置 frpc.exe（resources/frpc），导致 NSIS 卸载旧文件时 Rename 失败，
   //    报 "Failed to uninstall old application files"。taskkill 找不到进程
   //    会返回非 0，属正常，忽略即可。
-  try {
-    await execFileP('taskkill.exe', ['/F', '/IM', 'frpc.exe'], { timeout: 8000 });
-  } catch {
-    /* execFileP 不 reject，此处仅保险 */
-  }
-  // 2b) frpc 若由 Windows 服务托管（nssm 等），taskkill 后会立刻被拉活，
-  //     还是锁着安装目录。尽力停一下常见服务（per-user 应用通常没有
-  //     管理员权限，停不掉就交给安装器/用户处理），然后再确认一次。
-  for (const svc of ['nssmfrpc', 'frpc']) {
+  if (process.platform === 'win32') {
     try {
-      const q = await execFileP('sc.exe', ['query', svc], { timeout: 5000 });
-      if (q && /RUNNING/.test(q.stdout || '')) {
-        try {
-          await execFileP('sc.exe', ['stop', svc], { timeout: 5000 });
-          console.log(`[update] 已请求停止服务 ${svc}（frpc 由服务托管）`);
-        } catch {
-          console.log(`[update] 服务 ${svc} 在运行但停不掉（可能需要管理员权限）`);
+      await execFileP('taskkill.exe', ['/F', '/IM', 'frpc.exe'], { timeout: 8000 });
+    } catch {
+      /* execFileP 不 reject，此处仅保险 */
+    }
+    // 2b) frpc 若由 Windows 服务托管（nssm 等），taskkill 后会立刻被拉活，
+    //     还是锁着安装目录。尽力停一下常见服务（per-user 应用通常没有
+    //     管理员权限，停不掉就交给安装器/用户处理），然后再确认一次。
+    for (const svc of ['nssmfrpc', 'frpc']) {
+      try {
+        const q = await execFileP('sc.exe', ['query', svc], { timeout: 5000 });
+        if (q && /RUNNING/.test(q.stdout || '')) {
+          try {
+            await execFileP('sc.exe', ['stop', svc], { timeout: 5000 });
+            console.log(`[update] 已请求停止服务 ${svc}（frpc 由服务托管）`);
+          } catch {
+            console.log(`[update] 服务 ${svc} 在运行但停不掉（可能需要管理员权限）`);
+          }
         }
+      } catch {
+        /* 服务不存在（退出码 1060）——正常，跳过 */
+      }
+    }
+    // 2c) 最终确认：还有 frpc.exe 在跑就记日志提醒（不阻塞更新流程）
+    try {
+      const list = await execFileP('tasklist.exe', ['/FI', 'IMAGENAME eq frpc.exe'], { timeout: 5000 });
+      if (list && /frpc\.exe/i.test(list.stdout || '')) {
+        console.warn('[update] 警告：更新前 frpc.exe 仍在运行，可能锁住安装目录导致升级失败');
       }
     } catch {
-      /* 服务不存在（退出码 1060）——正常，跳过 */
+      /* 查询失败不影响更新 */
     }
-  }
-  // 2c) 最终确认：还有 frpc.exe 在跑就记日志提醒（不阻塞更新流程）
-  try {
-    const list = await execFileP('tasklist.exe', ['/FI', 'IMAGENAME eq frpc.exe'], { timeout: 5000 });
-    if (list && /frpc\.exe/i.test(list.stdout || '')) {
-      console.warn('[update] 警告：更新前 frpc.exe 仍在运行，可能锁住安装目录导致升级失败');
-    }
-  } catch {
-    /* 查询失败不影响更新 */
   }
   // 3) 写便条：更新后凭它把更新前在跑的所有隧道接回来
   if (wasManaged) {

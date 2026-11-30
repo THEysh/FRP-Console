@@ -1,58 +1,109 @@
 'use strict';
 
 /*
- * 打包前把 frpc.exe 取到 vendor/frpc/，由 electron-builder 的 extraResources
- * 打进安装包（安装后位于 <安装目录>\resources\frpc\frpc.exe）。
+ * 打包前把目标平台的 frpc 二进制取到 vendor/frpc/，由 electron-builder 的 extraResources
+ * 打进安装包（安装后位于 <安装目录>/resources/frpc/frpc[.exe]）。
  *
- * 为什么不直接把 exe 提交进仓库：单个文件 18 MB，进 git 就永久留在历史里。
- * 这里按需下载并缓存，CI 和本地打包都走同一条路径。
- *
- * 版本必须和 README 里写的 frp 版本、以及 resources/frps 的版本保持一致。
+ * 支持参数：
+ *   --platform=<win32|linux|darwin>  目标平台（默认当前宿主机）
+ *   --arch=<x64|arm64>               目标架构（默认当前宿主机）
+ *   --force                          即使已存在也重新准备
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const https = require('node:https');
+const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
 const FRP_VERSION = '0.61.0';
-const ZIP_NAME = `frp_${FRP_VERSION}_windows_amd64.zip`;
 const MIRROR = (process.env.FRP_DOWNLOAD_MIRROR || '').trim();
-const URL_PRIMARY = `https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/${ZIP_NAME}`;
-/* 固定校验和：锁定我们发布的 frpc.exe 到底来自哪份官方压缩包。
- * 有了它，走第三方镜像也是安全的（内容不对就换下一个源，绝不落盘），
- * 同时也能挡住「下载被截断但 HTTP 200」这类更隐蔽的坏包。 */
-const ZIP_SHA256 = 'ab7ae0633df538b35d0490212eabfd6d3a0051e9e446ae0053c9f63921a8c46e';
-const ZIP_SIZE = 12893922;
-/* GitHub 的 release 资产走 objects.githubusercontent.com，偶发 502/超时；
- * v1.2.92、v1.2.94 两次发版都栽在「准备内置 frpc.exe」这一步。
- * 因此除了官方地址，再带几个公共镜像 —— 全部按上面的 sha256 校验。 */
 const MIRROR_PREFIXES = ['https://ghfast.top/', 'https://ghproxy.net/', 'https://gh-proxy.com/'];
 
+/* 官方 frp_sha256_checksums.txt (v0.61.0) 锁定校验和。
+ * 走第三方镜像下载时同样必须严格比对 sha256，不符即拒绝落盘。 */
+const TARGETS = {
+  'win32-x64': {
+    archive: `frp_${FRP_VERSION}_windows_amd64.zip`,
+    sha256: 'ab7ae0633df538b35d0490212eabfd6d3a0051e9e446ae0053c9f63921a8c46e',
+    binName: 'frpc.exe',
+    isZip: true,
+  },
+  'win32-arm64': {
+    archive: `frp_${FRP_VERSION}_windows_arm64.zip`,
+    sha256: '939f3f3c78be9221a9bc3a2380c1168fb5797ba66504d7188890bf93838ee6d5',
+    binName: 'frpc.exe',
+    isZip: true,
+  },
+  'linux-x64': {
+    archive: `frp_${FRP_VERSION}_linux_amd64.tar.gz`,
+    sha256: '720a9fe2a3299346572544909a78c023344c88bde13c55b921e298e8c5ded21f',
+    binName: 'frpc',
+    isZip: false,
+  },
+  'linux-arm64': {
+    archive: `frp_${FRP_VERSION}_linux_arm64.tar.gz`,
+    sha256: '8d54b8faae5df02268bd784f78a155494893c6eb00070a185022198c1997ec7f',
+    binName: 'frpc',
+    isZip: false,
+  },
+  'darwin-x64': {
+    archive: `frp_${FRP_VERSION}_darwin_amd64.tar.gz`,
+    sha256: '731bab6f15ac2dcfc63d9b3c2040ee68c465f8520c5369a8a6f37c467568280b',
+    binName: 'frpc',
+    isZip: false,
+  },
+  'darwin-arm64': {
+    archive: `frp_${FRP_VERSION}_darwin_arm64.tar.gz`,
+    sha256: 'dafa23f2424ec1926f689a4d36d37e6e5b0050858755d2977a9e6171e1c8fb25',
+    binName: 'frpc',
+    isZip: false,
+  },
+};
+
+function readArg(flag, fallback) {
+  const prefix = `--${flag}=`;
+  const hit = process.argv.find((a) => a.startsWith(prefix));
+  if (hit) return hit.slice(prefix.length).trim();
+  const idx = process.argv.indexOf(`--${flag}`);
+  if (idx >= 0 && process.argv[idx + 1]) return String(process.argv[idx + 1]).trim();
+  return fallback;
+}
+
+const targetPlatform = readArg('platform', process.platform);
+const targetArch = readArg('arch', process.arch);
+const targetKey = `${targetPlatform}-${targetArch}`;
+const spec = TARGETS[targetKey];
+if (!spec) {
+  console.error(`[frpc] 不支持的目标平台/架构：${targetKey}（可选：${Object.keys(TARGETS).join(', ')}）`);
+  process.exit(1);
+}
+
+const URL_PRIMARY = `https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/${spec.archive}`;
 const root = path.join(__dirname, '..');
 const outDir = path.join(root, 'vendor', 'frpc');
-const outFile = path.join(outDir, 'frpc.exe');
-/* 仓库里自带一份官方压缩包（12.3 MB），打包时优先用它。
- *
- * 为什么不只靠下载：1.2.92 / 1.2.94 / 1.2.95 / 1.2.96 四次发版都卡在
- * 「准备内置 frpc.exe」这一步 —— GitHub 的 release 资产下载在 CI 上反复 502/超时，
- * 重试、镜像、curl 兜底都没能稳定解决。发版不该依赖对端的可用性，
- * 而 12 MB 的一次性体积换「永不失败」是划算的（安装包本身 88 MB）。
- * 没有这份 zip 时才走网络下载（下面那段保留着，仍带 sha256 校验）。 */
-const BUNDLED_ZIP = path.join(root, 'vendor', 'frp-src', ZIP_NAME);
+const outFile = path.join(outDir, spec.binName);
+const stampFile = path.join(outDir, '.frpc-target');
+const BUNDLED_ARCHIVE = path.join(root, 'vendor', 'frp-src', spec.archive);
 const force = process.argv.includes('--force');
 
-function exists(file) {
+function existsMatching(file) {
   try {
-    return fs.statSync(file).isFile() && fs.statSync(file).size > 1024 * 1024;
+    if (!fs.statSync(file).isFile() || fs.statSync(file).size < 5 * 1024 * 1024) return false;
+    if (!fs.existsSync(stampFile)) return targetKey === 'win32-x64' && spec.binName === 'frpc.exe';
+    return fs.readFileSync(stampFile, 'utf8').trim() === `${FRP_VERSION}:${targetKey}`;
   } catch {
     return false;
   }
 }
 
 function log(message) {
-  console.log(`[frpc] ${message}`);
+  console.log(`[frpc:${targetKey}] ${message}`);
+}
+
+function sha256(file) {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
 function download(url, target, redirects = 0) {
@@ -89,21 +140,29 @@ function download(url, target, redirects = 0) {
   });
 }
 
-/* 解压 zip。优先用 PowerShell 的 Expand-Archive：Windows 10 起必定存在，
- * 而且不会踩到「Git Bash 里的 GNU tar 把 C:\… 当成远程主机名」这个坑。
- * tar（bsdtar）留作兜底，供 PowerShell 被策略禁用的环境使用。 */
-function extract(zipPath, destDir) {
+function extract(archivePath, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
-  try {
-    execFileSync('powershell.exe', [
-      '-NoProfile', '-NonInteractive', '-Command',
-      `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${destDir}' -Force`,
-    ], { stdio: 'inherit' });
+  if (spec.isZip) {
+    if (process.platform === 'win32') {
+      try {
+        execFileSync('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-Command',
+          `Expand-Archive -LiteralPath '${archivePath}' -DestinationPath '${destDir}' -Force`,
+        ], { stdio: 'inherit' });
+        return;
+      } catch (e) {
+        log(`PowerShell 解压失败（${e.message}），改用 tar`);
+      }
+      execFileSync('tar', ['--force-local', '-xf', archivePath, '-C', destDir], { stdio: 'inherit' });
+      return;
+    }
+    execFileSync('unzip', ['-oq', archivePath, '-d', destDir], { stdio: 'inherit' });
     return;
-  } catch (e) {
-    log(`PowerShell 解压失败（${e.message}），改用 tar`);
   }
-  execFileSync('tar', ['--force-local', '-xf', zipPath, '-C', destDir], { stdio: 'inherit' });
+  const tarArgs = process.platform === 'win32'
+    ? ['--force-local', '-xzf', archivePath, '-C', destDir]
+    : ['-xzf', archivePath, '-C', destDir];
+  execFileSync('tar', tarArgs, { stdio: 'inherit' });
 }
 
 function findFrpc(dir) {
@@ -112,27 +171,35 @@ function findFrpc(dir) {
     if (entry.isDirectory()) {
       const hit = findFrpc(full);
       if (hit) return hit;
-    } else if (entry.name.toLowerCase() === 'frpc.exe') {
+    } else if (entry.name.toLowerCase() === spec.binName) {
       return full;
     }
   }
   return '';
 }
 
-/* 解压 + 安装到 vendor/frpc/frpc.exe。两条来源（仓库自带 zip / 网络下载）都走这里，
- * 保证「压缩包对、解出来的文件被截断」这类问题只在一处处理。 */
-function unpackAndInstall(work, zipPath) {
+function unpackAndInstall(work, archivePath) {
   log('解压…');
   const unpacked = path.join(work, 'unpacked');
-  extract(zipPath, unpacked);
+  extract(archivePath, unpacked);
   const found = findFrpc(unpacked);
-  if (!found) throw new Error(`压缩包里没找到 frpc.exe：${unpacked}`);
+  if (!found) throw new Error(`压缩包里没找到 ${spec.binName}：${unpacked}`);
 
   fs.mkdirSync(outDir, { recursive: true });
+  // 清理异平台残留二进制，防止 extraResources 把另一平台的 frpc 一起打进包
+  for (const name of ['frpc', 'frpc.exe']) {
+    if (name !== spec.binName) {
+      try { fs.rmSync(path.join(outDir, name), { force: true }); } catch { /* ignore */ }
+    }
+  }
   fs.copyFileSync(found, outFile);
-  const exeSize = fs.statSync(outFile).size;
-  if (exeSize < 10 * 1024 * 1024) throw new Error(`解压出的 frpc.exe 大小异常：${exeSize} 字节`);
-  log(`完成：${path.relative(root, outFile)}（${(exeSize / 1024 / 1024).toFixed(1)} MB）`);
+  if (!spec.isZip) {
+    try { fs.chmodSync(outFile, 0o755); } catch { /* ignore on win32 */ }
+  }
+  const binSize = fs.statSync(outFile).size;
+  if (binSize < 5 * 1024 * 1024) throw new Error(`解压出的 ${spec.binName} 大小异常：${binSize} 字节`);
+  fs.writeFileSync(stampFile, `${FRP_VERSION}:${targetKey}\n`, 'utf8');
+  log(`完成：${path.relative(root, outFile)}（${(binSize / 1024 / 1024).toFixed(1)} MB）`);
 
   try {
     fs.rmSync(work, { recursive: true, force: true });
@@ -142,23 +209,22 @@ function unpackAndInstall(work, zipPath) {
 }
 
 (async () => {
-  if (exists(outFile) && !force) {
+  if (existsMatching(outFile) && !force) {
     log(`已存在，跳过：${path.relative(root, outFile)}（${(fs.statSync(outFile).size / 1024 / 1024).toFixed(1)} MB）`);
     return;
   }
 
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'frpc-fetch-'));
-  const zipPath = path.join(work, ZIP_NAME);
+  const archivePath = path.join(work, spec.archive);
 
-  /* 仓库自带压缩包优先：校验 sha256 后直接用，不碰网络。 */
-  if (fs.existsSync(BUNDLED_ZIP)) {
-    const digest = require('node:crypto').createHash('sha256').update(fs.readFileSync(BUNDLED_ZIP)).digest('hex');
-    if (digest !== ZIP_SHA256) {
-      throw new Error(`仓库自带的 ${path.relative(root, BUNDLED_ZIP)} 校验失败（${digest}），请重新放置官方压缩包`);
+  if (fs.existsSync(BUNDLED_ARCHIVE)) {
+    const digest = sha256(BUNDLED_ARCHIVE);
+    if (digest !== spec.sha256) {
+      throw new Error(`仓库自带的 ${path.relative(root, BUNDLED_ARCHIVE)} 校验失败（${digest}），请重新放置官方压缩包`);
     }
-    log(`使用仓库自带压缩包：${path.relative(root, BUNDLED_ZIP)}（sha256 校验通过）`);
-    fs.copyFileSync(BUNDLED_ZIP, zipPath);
-    unpackAndInstall(work, zipPath);
+    log(`使用仓库自带压缩包：${path.relative(root, BUNDLED_ARCHIVE)}（sha256 校验通过）`);
+    fs.copyFileSync(BUNDLED_ARCHIVE, archivePath);
+    unpackAndInstall(work, archivePath);
     return;
   }
 
@@ -169,80 +235,64 @@ function unpackAndInstall(work, zipPath) {
   ].filter(Boolean);
 
   let lastError = null;
-  const sha256 = (file) => require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-  /* 校验下载结果：大小 + sha256。任何一项不符都当作「这个源不能用」，
-   * 换下一个（也正因为有它，走第三方镜像才是安全的）。 */
-  const verifyZip = () => {
-    const size = fs.statSync(zipPath).size;
-    if (size !== ZIP_SIZE) return { ok: false, error: `大小不对：${size}（应为 ${ZIP_SIZE}）` };
-    const digest = sha256(zipPath);
-    if (digest !== ZIP_SHA256) return { ok: false, error: `sha256 不匹配：${digest}` };
+  const verifyArchive = () => {
+    const digest = sha256(archivePath);
+    if (digest !== spec.sha256) return { ok: false, error: `sha256 不匹配：${digest}` };
     return { ok: true };
   };
-  /* 每个地址最多试 5 次（3/6/9/12 秒退避）。CI 上偶发的 502/超时会让整次发版失败，
-   * v1.2.92 / v1.2.94 / v1.2.95 都栽在「准备内置 frpc.exe」这一步。 */
+
   outer: for (const url of urls) {
     for (let attempt = 1; attempt <= 5; attempt += 1) {
       try {
         log(`下载 ${url}${attempt > 1 ? `（第 ${attempt} 次尝试）` : ''}`);
-        await download(url, zipPath);
-        const verdict = verifyZip();
+        await download(url, archivePath);
+        const verdict = verifyArchive();
         if (!verdict.ok) throw new Error(verdict.error);
         lastError = null;
         break outer;
       } catch (e) {
         lastError = e;
         log(`失败：${e.message}`);
-        try {
-          fs.rmSync(zipPath, { force: true });
-        } catch {
-          /* 删不掉也不影响下一个源覆盖写 */
-        }
+        try { fs.rmSync(archivePath, { force: true }); } catch { /* ignore */ }
         if (attempt < 5) await new Promise((r) => setTimeout(r, Math.min(24, attempt * 3) * 1000));
       }
     }
   }
 
-  /* 兜底：node 的 https 在 CI 上失败过很多次，但 runner 上的 curl 走的是另一套
-   * 连接栈和重试逻辑，成功率明显更高。curl 拿到的文件同样要过 sha256。 */
   if (lastError) {
     log('node 下载全部失败，改用系统 curl 再试一轮');
+    const curlBins = process.platform === 'win32' ? ['curl.exe', 'curl'] : ['curl'];
     for (const url of urls) {
-      for (const bin of ['curl.exe', 'curl']) {
+      for (const bin of curlBins) {
         try {
           log(`curl 下载 ${url}`);
-          execFileSync(bin, ['-fsSL', '--retry', '3', '--retry-delay', '3', '--max-time', '300', '-o', zipPath, url], {
+          execFileSync(bin, ['-fsSL', '--retry', '3', '--retry-delay', '3', '--max-time', '300', '-o', archivePath, url], {
             stdio: ['ignore', 'ignore', 'pipe'],
             timeout: 360000,
           });
-          const verdict = verifyZip();
+          const verdict = verifyArchive();
           if (!verdict.ok) throw new Error(verdict.error);
           lastError = null;
           break;
         } catch (e) {
           lastError = e;
           log(`curl 失败（${bin}）：${String((e && e.message) || e).slice(0, 200)}`);
-          try {
-            fs.rmSync(zipPath, { force: true });
-          } catch {
-            /* ignore */
-          }
+          try { fs.rmSync(archivePath, { force: true }); } catch { /* ignore */ }
         }
       }
       if (!lastError) break;
     }
   }
   if (lastError) {
-    // 失败时给出可操作的手工放置办法，和 README 的说明一致
     throw new Error(
-      `下载 ${ZIP_NAME} 失败：${lastError.message}\n` +
-      `可以手动下载后把 frpc.exe 放到 ${path.relative(root, outFile)}\n` +
+      `下载 ${spec.archive} 失败：${lastError.message}\n` +
+      `可以手动下载后把 ${spec.binName} 放到 ${path.relative(root, outFile)}\n` +
       `或设置 FRP_DOWNLOAD_MIRROR=https://ghproxy.net/ 走代理`,
     );
   }
 
-  log(`校验通过（sha256 ${ZIP_SHA256.slice(0, 12)}…，${(ZIP_SIZE / 1024 / 1024).toFixed(1)} MB）`);
-  unpackAndInstall(work, zipPath);
+  log(`校验通过（sha256 ${spec.sha256.slice(0, 12)}…）`);
+  unpackAndInstall(work, archivePath);
 })().catch((error) => {
   console.error(`[frpc] ${error.message}`);
   process.exit(1);

@@ -681,9 +681,11 @@ function candidateDirs(settings) {
   return dirs;
 }
 
+const FRPC_BIN_NAME = process.platform === 'win32' ? 'frpc.exe' : 'frpc';
+
 function looksLikeFrpcDir(dir) {
   try {
-    return fs.statSync(path.join(dir, 'frpc.exe')).isFile();
+    return fs.statSync(path.join(dir, FRPC_BIN_NAME)).isFile();
   } catch {
     return false;
   }
@@ -694,7 +696,7 @@ function discoverFrpc(settings) {
     return settings.frpcPath;
   }
   for (const dir of candidateDirs(settings)) {
-    if (looksLikeFrpcDir(dir)) return path.join(dir, 'frpc.exe');
+    if (looksLikeFrpcDir(dir)) return path.join(dir, FRPC_BIN_NAME);
   }
   return '';
 }

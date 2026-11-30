@@ -24,6 +24,10 @@ let elevatedCache = null;
 
 async function isElevated() {
   if (elevatedCache !== null) return elevatedCache;
+  if (process.platform !== 'win32') {
+    elevatedCache = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
+    return elevatedCache;
+  }
   const r = await powershell(
     '$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)',
     { timeout: 15000 },
@@ -55,6 +59,9 @@ function parseQc(stdout) {
 
 async function queryService(name) {
   if (!name) return { installed: false, state: 'missing', name };
+  if (process.platform !== 'win32') {
+    return { installed: false, state: 'missing', name, supported: false, error: '当前系统不使用 Windows 服务模式' };
+  }
   const r = await execFileP('sc.exe', ['query', name], { timeout: 10000 });
   const text = `${r.stdout}\n${r.stderr}`;
   if (r.code === 1060 || /1060|does not exist|指定的服务|不存在/i.test(text) && !/STATE/.test(text)) {
@@ -73,6 +80,7 @@ async function queryService(name) {
 }
 
 async function detectServiceName(preferred = 'frpc') {
+  if (process.platform !== 'win32') return preferred;
   const q = await queryService(preferred);
   if (q.installed) return preferred;
   const script = [
@@ -118,6 +126,9 @@ function friendlyScError(r) {
 }
 
 async function runSc(args, { allowElevate = true, timeout = 60000 } = {}) {
+  if (process.platform !== 'win32') {
+    return { ok: false, via: 'unsupported', output: '当前系统不支持 Windows 服务管理', code: 1 };
+  }
   const direct = await execFileP('sc.exe', args, { timeout });
   if (direct.ok) return { ok: true, via: 'direct', output: direct.stdout.trim(), code: 0 };
   if (!allowElevate) return { ok: false, via: 'direct', output: friendlyScError(direct), code: direct.code, raw: `${direct.stdout}${direct.stderr}` };

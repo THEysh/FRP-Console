@@ -66,12 +66,16 @@ function unsupportedReason() {
   // 便携版启动时 electron-builder 会注入这两个环境变量
   if (process.env.PORTABLE_EXECUTABLE_DIR || process.env.PORTABLE_EXECUTABLE_FILE) return 'portable';
   if (!app.isPackaged) return 'dev';
+  if (process.platform === 'linux' && !process.env.APPIMAGE) return 'linux-pkg';
+  if (process.platform === 'darwin') return 'mac-unsigned';
   return '';
 }
 
 function reasonText(reason) {
   if (reason === 'portable') return '便携版不支持自动更新，请到 Release 页下载新版本';
   if (reason === 'dev') return '开发模式（未打包）不检查更新';
+  if (reason === 'linux-pkg') return '当前为 Linux deb/rpm 包，请到 Release 页下载新版本更新（AppImage 支持应用内更新）';
+  if (reason === 'mac-unsigned') return '当前 macOS 版本暂未签名，请到 Release 页下载新版 DMG 手动覆盖安装';
   return '';
 }
 
