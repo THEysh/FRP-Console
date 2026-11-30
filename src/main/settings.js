@@ -348,17 +348,17 @@ function serverSecretFile() {
  * 每台服务器的密码只属于自己的档案槽位，绝不跨档案回退；
  * legacy 是 v1 的单密码，迁移成功后立即删除。
  */
-/* 密文库内存缓存（1.2.239）：
+/* 密文库内存缓存（1.2.239，1.2.245 改异步）：
  * buildState()/connectionSummary() 每 3 秒轮询会反复调用 hasConnectionSecret/hasServerSecret/hasCloudflareToken，
  * 此前每次都同步 fs.readFileSync + JSON.parse + Windows DPAPI 解密。
- * 改为缓存密文结构 + 按密文串缓存「是否可解密」布尔值（内存不存明文密码），写入/清除时立即同步更新。 */
+ * 改为缓存密文结构（内存不存明文密码），写入/清除时立即同步更新；
+ * has* 只看「是否存过密文」不再解密（解密只在真正连接/签发时异步做）。 */
 let secretStoreCache = null;
 let secretStoreCacheFile = '';
 let secretStoreCacheStamp = '';
 let dnsSecretStoreCache = null;
 let dnsSecretStoreCacheFile = '';
 let dnsSecretStoreCacheStamp = '';
-const validEncCache = new Map();
 
 /* 密文库文件指纹（mtime + size）：双开 / 恢复备份 / 重装后文件内容会变，
  * 光比路径不够，必须比指纹才能发现「文件被改写了」，否则本进程会永久用旧缓存
@@ -402,35 +402,45 @@ function writeSecretStore(store) {
   return payload;
 }
 
-function decrypt(value) {
+/* safeStorage 同步 API 在 Electron 45 起废弃、46 删除，统一迁到异步 API。
+ * 缓存 isAsyncEncryptionAvailable 的结果：Windows DPAPI 在 app ready 后恒定可用，无需反复探测。 */
+let encryptionAvailability = null; // null=未探测
+
+async function isEncryptionAvailableAsync() {
+  if (encryptionAvailability !== null) return encryptionAvailability;
   try {
-    if (!value || !value.enc || !safeStorage.isEncryptionAvailable()) return '';
-    return safeStorage.decryptString(Buffer.from(String(value.enc), 'base64'));
+    encryptionAvailability = await safeStorage.isAsyncEncryptionAvailable();
+  } catch {
+    encryptionAvailability = false;
+  }
+  return encryptionAvailability;
+}
+
+async function decrypt(value) {
+  try {
+    if (!value || !value.enc) return '';
+    if (!(await isEncryptionAvailableAsync())) return '';
+    const out = await safeStorage.decryptStringAsync(Buffer.from(String(value.enc), 'base64'));
+    // out = { shouldReEncrypt, result }。result 始终是正确明文；shouldReEncrypt 只提示密钥已轮换，
+    // Windows DPAPI 极少触发，忽略它（下次保存自然会用新钥重加密）。
+    return String(out && out.result || '');
   } catch {
     return '';
   }
 }
 
-/* 负结果缓存 TTL：safeStorage 临时不可用（系统加密服务抽风）时，decrypt 会误判「无法解密」，
- * 如果把这个 false 永久缓存，等加密服务恢复后可用密码也会被一直判死。 */
-const NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
-
-function hasValidEncrypted(value) {
-  if (!value || !value.enc) return false;
-  const key = String(value.enc);
-  const hit = validEncCache.get(key);
-  if (hit) {
-    if (hit.ok) return true;                 // 正结果可长期缓存
-    if (Date.now() - hit.at < NEGATIVE_CACHE_TTL_MS) return false; // 负结果只在 TTL 内生效
-  }
-  if (!safeStorage.isEncryptionAvailable()) return false; // 不可用时不缓存，避免污染
-  const ok = !!decrypt(value);
-  if (validEncCache.size > 128) validEncCache.clear();
-  validEncCache.set(key, { ok, at: Date.now() });
-  return ok;
+async function encrypt(plainText) {
+  const buf = await safeStorage.encryptStringAsync(String(plainText));
+  return buf.toString('base64');
 }
 
-function readServerSecret(serverId = '') {
+/* has* 只看「是否存过密文」，不做解密：解密是异步的，而 has* 在 buildState /
+ * 排序比较器等同步上下文里被高频调用。真正要明文时才走 read*（异步 decrypt）。 */
+function hasSecret(value) {
+  return !!(value && value.enc);
+}
+
+async function readServerSecret(serverId = '') {
   const store = readSecretStore();
   const id = String(serverId || '').trim();
   if (id) return decrypt(store.items[id]);
@@ -446,7 +456,7 @@ function connectionSecretKey(connectionId = '') {
   return id ? `conn:${id}` : '';
 }
 
-function readConnectionSecret(connectionId = '') {
+async function readConnectionSecret(connectionId = '') {
   const key = connectionSecretKey(connectionId);
   if (!key) return '';
   return readServerSecret(key);
@@ -455,10 +465,10 @@ function readConnectionSecret(connectionId = '') {
 function hasConnectionSecret(connectionId = '') {
   const key = connectionSecretKey(connectionId);
   if (!key) return false;
-  return hasValidEncrypted(readSecretStore().items[key]);
+  return hasSecret(readSecretStore().items[key]);
 }
 
-function saveConnectionSecret(connectionId, password) {
+async function saveConnectionSecret(connectionId, password) {
   const key = connectionSecretKey(connectionId);
   if (!key) return { ok: false, error: '缺少连接 ID' };
   return saveServerSecret(key, password);
@@ -473,24 +483,24 @@ function clearConnectionSecret(connectionId = '') {
 function hasServerSecret(serverId = '') {
   const store = readSecretStore();
   const id = String(serverId || '').trim();
-  if (id) return hasValidEncrypted(store.items[id]);
+  if (id) return hasSecret(store.items[id]);
   const first = Object.values(store.items)[0];
-  if (first) return hasValidEncrypted(first);
-  return hasValidEncrypted(store.legacy);
+  if (first) return hasSecret(first);
+  return hasSecret(store.legacy);
 }
 
 function hasLegacySecret() {
-  return hasValidEncrypted(readSecretStore().legacy);
+  return hasSecret(readSecretStore().legacy);
 }
 
-function saveServerSecret(serverId, password) {
+async function saveServerSecret(serverId, password) {
   const id = String(serverId || '').trim();
   if (!id) return { ok: false, error: '缺少服务器档案 ID' };
   if (!password) return clearServerSecret(id);
-  if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: '当前系统不支持加密存储，未保存密码' };
+  if (!(await isEncryptionAvailableAsync())) return { ok: false, error: '当前系统不支持加密存储，未保存密码' };
   try {
     const store = readSecretStore();
-    store.items[id] = { enc: safeStorage.encryptString(String(password)).toString('base64'), at: Date.now() };
+    store.items[id] = { enc: await encrypt(String(password)), at: Date.now() };
     writeSecretStore(store);
     return { ok: true };
   } catch (error) {
@@ -508,13 +518,13 @@ function clearServerSecret(serverId = '') {
   return { ok: true };
 }
 
-function migrateLegacySecret(serverId) {
+async function migrateLegacySecret(serverId) {
   const store = readSecretStore();
   if (!store.legacy || !serverId) return false;
-  const password = decrypt(store.legacy);
-  if (!password || !safeStorage.isEncryptionAvailable()) return false;
+  const password = await decrypt(store.legacy);
+  if (!password || !(await isEncryptionAvailableAsync())) return false;
   try {
-    store.items[serverId] = { enc: safeStorage.encryptString(password).toString('base64'), at: Date.now() };
+    store.items[serverId] = { enc: await encrypt(password), at: Date.now() };
     store.legacy = null; // 迁移完成即销毁单密码，避免出现两份来源
     writeSecretStore(store);
     return true;
@@ -554,21 +564,21 @@ function writeDnsSecretStore(store) {
   return payload;
 }
 
-function readCloudflareToken() {
+async function readCloudflareToken() {
   const store = readDnsSecretStore();
   return decrypt(store.cloudflare);
 }
 
 function hasCloudflareToken() {
-  return hasValidEncrypted(readDnsSecretStore().cloudflare);
+  return hasSecret(readDnsSecretStore().cloudflare);
 }
 
-function saveCloudflareToken(token) {
+async function saveCloudflareToken(token) {
   if (!token) return clearCloudflareToken();
-  if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: '当前系统不支持加密存储，未保存 token' };
+  if (!(await isEncryptionAvailableAsync())) return { ok: false, error: '当前系统不支持加密存储，未保存 token' };
   try {
     const store = readDnsSecretStore();
-    store.cloudflare = { enc: safeStorage.encryptString(String(token)).toString('base64'), at: Date.now() };
+    store.cloudflare = { enc: await encrypt(String(token)), at: Date.now() };
     writeDnsSecretStore(store);
     return { ok: true };
   } catch (error) {

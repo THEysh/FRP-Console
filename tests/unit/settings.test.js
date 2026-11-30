@@ -13,7 +13,11 @@ Module._load = function patched(request, parent, isMain) {
   if (request === 'electron') {
     return {
       app: { getPath: () => process.cwd(), getAppPath: () => process.cwd(), getName: () => 'frp-console-test' },
-      safeStorage: { isEncryptionAvailable: () => false, encryptString: () => Buffer.alloc(0), decryptString: () => '' },
+      safeStorage: {
+        isAsyncEncryptionAvailable: async () => false,
+        encryptStringAsync: async () => Buffer.alloc(0),
+        decryptStringAsync: async () => ({ result: '', shouldReEncrypt: false }),
+      },
     };
   }
   return originalLoad.call(this, request, parent, isMain);

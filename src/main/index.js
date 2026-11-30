@@ -177,10 +177,10 @@ const acmeManager = new AcmeManager({ userDataDir: settingsModule.dataDir() });
 let deployCertToServer = null;
 
 /* 当前 DNS 验证渠道（现阶段只有 Cloudflare）。证书签发 / 自动续期共用。 */
-function currentDnsProvider() {
+async function currentDnsProvider() {
   const provider = String(settings.dnsProvider || '').trim().toLowerCase();
   if (provider === 'cloudflare') {
-    const token = settingsModule.readCloudflareToken();
+    const token = await settingsModule.readCloudflareToken();
     if (!token) return { ok: false, error: '尚未配置 Cloudflare API token' };
     return { ok: true, dns: new CloudflareDns({ token }) };
   }
@@ -513,7 +513,7 @@ function ensureClientServerProfile({ activate = false } = {}) {
   return profile;
 }
 
-function migrateLegacyServerSecret() {
+async function migrateLegacyServerSecret() {
   if (!settingsModule.hasLegacySecret()) return false;
   const candidates = serverProfiles();
   if (!candidates.length) return false;
@@ -554,7 +554,7 @@ function upsertServerProfile(input, { activate = false } = {}) {
  * 于是同一个 IP 能堆出十几条同名档案（下拉里分不清、改错条目不生效）。
  * 这里把同一台机器的多条合并成一条：先备份，再搬密码、再重指绑定关系。
  * 幂等：没有重复时什么都不做，也不写盘。 */
-function dedupeServerProfiles({ backup = true } = {}) {
+async function dedupeServerProfiles({ backup = true } = {}) {
   const before = serverProfiles();
   const { servers, merged } = settingsModule.mergeDuplicateServers(before);
   if (!merged.length) return { ok: true, changed: false, before: before.length, after: before.length, groups: [] };
@@ -582,8 +582,8 @@ function dedupeServerProfiles({ backup = true } = {}) {
     if (!settingsModule.hasServerSecret(group.keepId)) {
       const donor = group.dropped.find((id) => settingsModule.hasServerSecret(id));
       if (donor) {
-        const secret = settingsModule.readServerSecret(donor);
-        if (secret) settingsModule.saveServerSecret(group.keepId, secret);
+        const secret = await settingsModule.readServerSecret(donor);
+        if (secret) await settingsModule.saveServerSecret(group.keepId, secret);
       }
     }
     for (const dropped of group.dropped) settingsModule.clearServerSecret(dropped);
@@ -2060,7 +2060,7 @@ function connectionSummary(conn) {
     port: conn.port || 22,
     username: conn.username || 'root',
     /* 界面要能说「这条连接已经存过密码」，否则用户每次都得重新输。 */
-    hasPassword: !!(settingsModule.readConnectionSecret(conn.id) || (conn.serverId && settingsModule.hasServerSecret(conn.serverId))),
+    hasPassword: !!(settingsModule.hasConnectionSecret(conn.id) || (conn.serverId && settingsModule.hasServerSecret(conn.serverId))),
     /* 界面「目标服务器」下拉要标出哪条还没配地址（`未配置`）。
      * 取的是这条连接自己 frpc.toml 里的 serverAddr，不是当前会话那台。 */
     serverAddr: (() => {
@@ -4583,7 +4583,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     const patch = {};
     if (payload.password !== undefined) {
       const pw = String(payload.password || '');
-      const r = pw ? settingsModule.saveConnectionSecret(conn.id, pw) : settingsModule.clearConnectionSecret(conn.id);
+      const r = pw ? await settingsModule.saveConnectionSecret(conn.id, pw) : settingsModule.clearConnectionSecret(conn.id);
       if (!r.ok) return fail(r.error || '保存密码失败');
       patch.hasPassword = !!pw;
     }
@@ -5051,7 +5051,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
 
   /* 手动「整理重复档案」：与启动时的自动迁移同一套逻辑，幂等，随时可按。 */
   ipcMain.handle('server:profiles-dedupe', async () => {
-    const result = dedupeServerProfiles();
+    const result = await dedupeServerProfiles();
     if (result.changed) {
       notify('info', '已合并重复的服务器档案', `${result.before} 条 → ${result.after} 条：${result.summary || ''}`);
       pushState();
@@ -5114,7 +5114,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     const profile = upsertServerProfile(patch, { activate: true });
     const password = String(payload.password || '');
     if (password) {
-      const saved = settingsModule.saveServerSecret(profile.id, password);
+      const saved = await settingsModule.saveServerSecret(profile.id, password);
       if (!saved.ok) return fail(saved.error, { state: serverState() });
     } else if (payload.remember === false) {
       settingsModule.clearServerSecret(profile.id);
@@ -5312,8 +5312,8 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     const wasNew = !profile;
     if (!profile) profile = upsertServerProfile({ host, port, username, name: host });
     /* 1.2.193：密码按连接存；老数据仍在档案键下，所以依次回退。 */
-    if (!password && connNow && !hostChanged) password = settingsModule.readConnectionSecret(connNow.id);
-    if (!password && !hostChanged) password = settingsModule.readServerSecret(profile.id);
+    if (!password && connNow && !hostChanged) password = await settingsModule.readConnectionSecret(connNow.id);
+    if (!password && !hostChanged) password = await settingsModule.readServerSecret(profile.id);
     if (!password) {
       return fail(
         hostChanged ? `这条连接原来的地址是 ${connNow.host}，现在改成 ${host}：请补上这台机器的 SSH 密码` : '请输入密码',
@@ -5360,10 +5360,10 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     rememberConnectionTarget(connNow ? connNow.id : (settings && settings.activeConnectionId), { host, port, username });
     if (hostChanged && connNow) settingsModule.clearConnectionSecret(connNow.id);
     if (payload.remember) {
-      const saved = settingsModule.saveServerSecret(profile.id, password);
+      const saved = await settingsModule.saveServerSecret(profile.id, password);
       if (!saved.ok) return fail(saved.error, { state: serverState() });
       /* 连接也记一份：以后这条连接不依赖档案也能自己连上。 */
-      if (connNow) settingsModule.saveConnectionSecret(connNow.id, password);
+      if (connNow) await settingsModule.saveConnectionSecret(connNow.id, password);
     } else if (payload.password) {
       settingsModule.clearServerSecret(profile.id);
       if (connNow) settingsModule.clearConnectionSecret(connNow.id);
@@ -6295,8 +6295,8 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
 
     const prof = findServerProfileByKey({ host, port }) || (conn.serverId ? findServerProfile(conn.serverId) : null);
     let secret = String(password || '');
-    if (!secret) secret = settingsModule.readConnectionSecret(conn.id);
-    if (!secret && prof) secret = settingsModule.readServerSecret(prof.id);
+    if (!secret) secret = await settingsModule.readConnectionSecret(conn.id);
+    if (!secret && prof) secret = await settingsModule.readServerSecret(prof.id);
     if (!secret) {
       return fail(`「${conn.name || host}」尚未保存 SSH 密码`, {
         needsPassword: true,
@@ -6317,8 +6317,8 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       return fail(sshConnectHint(res.error), { connectionId: conn.id, host, port });
     }
     if (password && remember) {
-      settingsModule.saveConnectionSecret(conn.id, password);
-      if (prof) settingsModule.saveServerSecret(prof.id, password);
+      await settingsModule.saveConnectionSecret(conn.id, password);
+      if (prof) await settingsModule.saveServerSecret(prof.id, password);
     }
     try {
       return await fn(tmp, { conn, host, port, username, reused: false });
@@ -6563,7 +6563,7 @@ function domainOwners(domain) {
       if (!wantedDomains.length) return fail('请先填写要签发的域名（第一项作为主域名）');
       const badDomain = wantedDomains.find((d) => !/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(d));
       if (badDomain) return fail(`域名「${badDomain}」不合法：只填域名本身，通配符写成 *.example.com`);
-      const provider = currentDnsProvider();
+      const provider = await currentDnsProvider();
       if (!provider.ok) return fail(provider.error);
       const sendProgress = (data) => {
         try { event.sender.send('cert:progress', data); } catch { /* 窗口销毁时忽略 */ }
@@ -6587,7 +6587,7 @@ function domainOwners(domain) {
       const domain = String((payload && payload.domain) || '').trim();
       if (!domain) return fail('缺少域名');
       const existing = acmeManager.get(domain);
-      const provider = currentDnsProvider();
+      const provider = await currentDnsProvider();
       if (!provider.ok) return fail(provider.error);
       const email = existing && existing.email ? existing.email : String(settings.acmeEmail || '');
       const sendProgress = (data) => {
@@ -6979,7 +6979,7 @@ function domainOwners(domain) {
         dnsCheck.resolveName(name),
         (async () => {
           try {
-            const provider = currentDnsProvider();
+            const provider = await currentDnsProvider();
             if (!provider.ok || !provider.dns || typeof provider.dns.listRecords !== 'function') {
               return { configured: false, records: [], error: '' };
             }
@@ -7038,7 +7038,7 @@ function domainOwners(domain) {
 
   ipcMain.handle('dns:add-record', async (_event, payload = {}) => {
     try {
-      const provider = currentDnsProvider();
+      const provider = await currentDnsProvider();
       if (!provider.ok || !provider.dns || typeof provider.dns.createRecord !== 'function') {
         return fail('尚未配置 DNS 验证渠道（需要 Cloudflare token）');
       }
@@ -7064,7 +7064,7 @@ function domainOwners(domain) {
 
   ipcMain.handle('dns:del-record', async (_event, payload = {}) => {
     try {
-      const provider = currentDnsProvider();
+      const provider = await currentDnsProvider();
       if (!provider.ok || !provider.dns || typeof provider.dns.deleteRecord !== 'function') {
         return fail('尚未配置 DNS 验证渠道（需要 Cloudflare token）');
       }
@@ -7083,7 +7083,7 @@ function domainOwners(domain) {
     try {
       const token = String((payload && payload.token) || '').trim();
       // 允许直接验一个刚填还没保存的 token；没传就用已保存的。
-      const dns = token ? new CloudflareDns({ token }) : (currentDnsProvider().dns || null);
+      const dns = token ? new CloudflareDns({ token }) : ((await currentDnsProvider()).dns || null);
       if (!dns || typeof dns.verifyToken !== 'function') return fail('尚未配置 DNS 验证渠道（需要 Cloudflare token）');
       const r = await dns.verifyToken();
       return ok(r);
@@ -7095,7 +7095,7 @@ function domainOwners(domain) {
   /* 域名向导「一键建解析」：给域名建/改 A 记录，指向 frps 服务器 IP。 */
   ipcMain.handle('dns:set-a', async (event, payload = {}) => {
     try {
-      const provider = currentDnsProvider();
+      const provider = await currentDnsProvider();
       if (!provider.ok || !provider.dns || typeof provider.dns.setARecord !== 'function') return fail('尚未配置 DNS 验证渠道（需要 Cloudflare token）');
       const domain = String((payload && payload.domain) || '').trim();
       if (!domain) return fail('请先输入域名');
@@ -7121,7 +7121,7 @@ function domainOwners(domain) {
       if (provider === 'cloudflare') {
         const token = String((payload && payload.token) || '').trim();
         if (token) {
-          const saved = settingsModule.saveCloudflareToken(token);
+          const saved = await settingsModule.saveCloudflareToken(token);
           if (!saved.ok) return fail(saved.error);
         }
       } else {
@@ -7248,7 +7248,7 @@ async function syncNginxProxyStateInBackground() {
     if (serverSession.connected) return; // 已连服务器页，loadServerSnapshot 会处理
     const profile = activeServerProfile();
     if (!profile || !profile.host || !profile.username) return;
-    const secret = settingsModule.readServerSecret(profile.id);
+    const secret = await settingsModule.readServerSecret(profile.id);
     if (!secret) return; // 没存密码，无法自动连
     const myEpoch = sessionEpoch;
     const conn = await serverSession.connect({
@@ -7274,7 +7274,7 @@ async function autoRenewExpiringCerts() {
   if (autoRenewRunning) return;
   autoRenewRunning = true;
   try {
-    const provider = currentDnsProvider();
+    const provider = await currentDnsProvider();
     if (!provider.ok) return; // 没配 DNS 渠道就跳过，静默。
     /* 续期之前先记住「这些域名当初部署到哪台服务器」——storeCertificate 会重写 metadata，
      * 续完再读就拿不到上一次的部署记录了。 */
@@ -7437,10 +7437,10 @@ async function bootstrap() {
   multiConnection = createConnectionRuntime();
   setActiveManager(settings.activeConnectionId);
   ensureClientServerProfile();
-  migrateLegacyServerSecret();
+  await migrateLegacyServerSecret();
   /* 老数据里同一个 IP 可能堆着十几条档案（连接表单每连一次就新建一条）。
    * 先合并再往下走：后面的 activeServerId 兜底、托盘菜单、下拉列表都按「一台机器一条」来。 */
-  dedupeServerProfiles();
+  await dedupeServerProfiles();
   /* 访问路径的历史脏数据：老版本不限字符、也不看代理类型，settings 里可能留着
    * 「udp 代理带访问路径」或带分号/换行的路径（那种值会写进 nginx 的 return 302）。
    * 启动时统一过一遍闸：类型不对或字符不合法的直接丢掉，免得以后改类型时突然生效。 */

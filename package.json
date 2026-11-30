@@ -1,7 +1,7 @@
 {
   "name": "frp-console",
   "productName": "FRP控制台",
-  "version": "1.2.244",
+  "version": "1.2.245",
   "description": "FRP 内网穿透图形控制台：代理管理、本机端口扫描、frps 远程管理、热重载与实时日志",
   "main": "src/main/index.js",
   "author": "杨盛晖",
@@ -56,7 +56,7 @@
     "ssh2": "^1.16.0"
   },
   "devDependencies": {
-    "electron": "31.7.7",
+    "electron": "45.5.0",
     "electron-builder": "26.18.0",
     "eslint": "^9.39.4"
   },
