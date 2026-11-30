@@ -1,13 +1,13 @@
 name: cleanup-releases
 
-# 手动触发：清理仓库历史 Release（含已删 tag 留下的草稿 / untagged 记录）与多余旧 tag，仅保留指定版本。
+# 手动触发：清理仓库历史 Release（含草稿 / untagged 记录）与多余旧 Tag，仅保留最近的 N 个已发布版本（默认 10 个）。
 on:
   workflow_dispatch:
     inputs:
-      keep_tag:
-        description: '要保留的唯一版本标签（如 v1.2.242）'
+      keep_count:
+        description: '保留最近的正式版本数量（默认 10，最少 1）'
         required: true
-        default: 'v1.2.242'
+        default: '10'
         type: string
 
 permissions:
@@ -19,26 +19,46 @@ jobs:
     steps:
       - name: 清理旧 Releases 与 Tags
         uses: actions/github-script@v7
+        env:
+          KEEP_COUNT: ${{ inputs.keep_count }}
         with:
           script: |
             const { owner, repo } = context.repo;
-            const keepTag = String(core.getInput('keep_tag') || '').trim();
-            if (!keepTag) core.setFailed('keep_tag 不能为空');
+            const keepCount = Number.parseInt(String(process.env.KEEP_COUNT || '10').trim(), 10);
+            if (!Number.isInteger(keepCount) || keepCount < 1) {
+              core.setFailed(`keep_count 必须是 >= 1 的整数，当前值：${process.env.KEEP_COUNT}`);
+              return;
+            }
 
             const releases = await github.paginate(github.rest.repos.listReleases, {
               owner,
               repo,
               per_page: 100,
             });
-            const hasKeep = releases.some((r) => r.tag_name === keepTag && !r.draft);
-            if (!hasKeep) {
-              core.setFailed(`未找到已发布的 ${keepTag}，为避免误删全部版本已中止`);
+
+            // 只把已正式发布的 Release 计入保留名额，按发布时间倒序取最新 keepCount 个
+            const published = releases
+              .filter((r) => !r.draft && r.tag_name)
+              .sort((a, b) => {
+                const ta = new Date(a.published_at || a.created_at || 0).getTime();
+                const tb = new Date(b.published_at || b.created_at || 0).getTime();
+                return tb - ta;
+              });
+
+            if (published.length === 0) {
+              core.setFailed('未找到任何已发布的 Release，为避免误删已中止');
               return;
             }
 
+            const keepReleases = published.slice(0, keepCount);
+            const keepReleaseIds = new Set(keepReleases.map((r) => r.id));
+            const keepTags = new Set(keepReleases.map((r) => r.tag_name));
+
+            core.info(`保留最近 ${keepReleases.length} 个版本：${[...keepTags].join(', ')}`);
+
             let deletedReleases = 0;
             for (const rel of releases) {
-              if (rel.tag_name === keepTag && !rel.draft) continue;
+              if (keepReleaseIds.has(rel.id)) continue;
               await github.rest.repos.deleteRelease({ owner, repo, release_id: rel.id });
               deletedReleases += 1;
             }
@@ -50,7 +70,7 @@ jobs:
             });
             let deletedTags = 0;
             for (const t of tags) {
-              if (t.name === keepTag) continue;
+              if (keepTags.has(t.name)) continue;
               try {
                 await github.rest.git.deleteRef({ owner, repo, ref: `tags/${t.name}` });
                 deletedTags += 1;
@@ -59,4 +79,4 @@ jobs:
               }
             }
 
-            core.info(`清理完成：删除 ${deletedReleases} 条旧 Release，删除 ${deletedTags} 个旧 Tag，仅保留 ${keepTag}`);
+            core.info(`清理完成：删除 ${deletedReleases} 条旧 Release，删除 ${deletedTags} 个旧 Tag，保留 ${keepReleases.length} 个最新版本`);
