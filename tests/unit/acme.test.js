@@ -51,6 +51,33 @@ test('removeLocal：目录不存在时明确回 removed:false，不再假装删�
   }
 });
 
+test('removeLocal：拒绝路径穿越（certFolder("..") 会指向 certsDir 之外）', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'frp-acme-traversal-'));
+  try {
+    const marker = path.join(tmp, 'settings.json');
+    fs.writeFileSync(marker, '{"keep":true}');
+    const mgr = new acme.AcmeManager({ userDataDir: tmp });
+    const res = mgr.removeLocal('..');
+    assert.equal(res.ok, false);
+    assert.equal(fs.existsSync(marker), true, '不能删到 certs 目录之外');
+    assert.equal(mgr.removeLocal('.').ok, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('importCertificate：拒绝会导致目录穿越/含路径分隔符的域名', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'frp-acme-import-'));
+  try {
+    const mgr = new acme.AcmeManager({ userDataDir: tmp });
+    const bad = mgr.importCertificate({ domain: '..', certPem: 'x', keyPem: 'y' });
+    assert.equal(bad.ok, false);
+    assert.match(bad.error, /不合法/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('staleDeployments：续期后没重新部署到服务器的证书能被找出来', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'frp-acme-stale-'));
   try {

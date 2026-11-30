@@ -354,13 +354,28 @@ function serverSecretFile() {
  * 改为缓存密文结构 + 按密文串缓存「是否可解密」布尔值（内存不存明文密码），写入/清除时立即同步更新。 */
 let secretStoreCache = null;
 let secretStoreCacheFile = '';
+let secretStoreCacheStamp = '';
 let dnsSecretStoreCache = null;
 let dnsSecretStoreCacheFile = '';
+let dnsSecretStoreCacheStamp = '';
 const validEncCache = new Map();
+
+/* 密文库文件指纹（mtime + size）：双开 / 恢复备份 / 重装后文件内容会变，
+ * 光比路径不够，必须比指纹才能发现「文件被改写了」，否则本进程会永久用旧缓存
+ * （hasConnectionSecret 一直说“已保存”，写入时把别处删掉的密码复活）。 */
+function fileStamp(file) {
+  try {
+    const s = fs.statSync(file);
+    return `${s.mtimeMs}:${s.size}`;
+  } catch {
+    return '';
+  }
+}
 
 function readSecretStore() {
   const file = serverSecretFile();
-  if (secretStoreCache && secretStoreCacheFile === file) return secretStoreCache;
+  const stamp = fileStamp(file);
+  if (secretStoreCache && secretStoreCacheFile === file && secretStoreCacheStamp === stamp) return secretStoreCache;
   const raw = readJson(file, null);
   let store;
   if (!raw || typeof raw !== 'object') {
@@ -372,6 +387,7 @@ function readSecretStore() {
   }
   secretStoreCache = store;
   secretStoreCacheFile = file;
+  secretStoreCacheStamp = stamp;
   return store;
 }
 
@@ -382,6 +398,7 @@ function writeSecretStore(store) {
   writeJsonAtomic(file, payload);
   secretStoreCache = { v: 2, items: payload.items, legacy: payload.legacy || null };
   secretStoreCacheFile = file;
+  secretStoreCacheStamp = fileStamp(file);
   return payload;
 }
 
@@ -394,13 +411,22 @@ function decrypt(value) {
   }
 }
 
+/* 负结果缓存 TTL：safeStorage 临时不可用（系统加密服务抽风）时，decrypt 会误判「无法解密」，
+ * 如果把这个 false 永久缓存，等加密服务恢复后可用密码也会被一直判死。 */
+const NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
+
 function hasValidEncrypted(value) {
   if (!value || !value.enc) return false;
   const key = String(value.enc);
-  if (validEncCache.has(key)) return validEncCache.get(key);
+  const hit = validEncCache.get(key);
+  if (hit) {
+    if (hit.ok) return true;                 // 正结果可长期缓存
+    if (Date.now() - hit.at < NEGATIVE_CACHE_TTL_MS) return false; // 负结果只在 TTL 内生效
+  }
+  if (!safeStorage.isEncryptionAvailable()) return false; // 不可用时不缓存，避免污染
   const ok = !!decrypt(value);
   if (validEncCache.size > 128) validEncCache.clear();
-  validEncCache.set(key, ok);
+  validEncCache.set(key, { ok, at: Date.now() });
   return ok;
 }
 
@@ -505,13 +531,15 @@ function dnsSecretFile() {
 
 function readDnsSecretStore() {
   const file = dnsSecretFile();
-  if (dnsSecretStoreCache && dnsSecretStoreCacheFile === file) return dnsSecretStoreCache;
+  const stamp = fileStamp(file);
+  if (dnsSecretStoreCache && dnsSecretStoreCacheFile === file && dnsSecretStoreCacheStamp === stamp) return dnsSecretStoreCache;
   const raw = readJson(file, null);
   const store = (!raw || typeof raw !== 'object')
     ? { v: 1, cloudflare: null }
     : { v: 1, cloudflare: raw.cloudflare && raw.cloudflare.enc ? raw.cloudflare : null };
   dnsSecretStoreCache = store;
   dnsSecretStoreCacheFile = file;
+  dnsSecretStoreCacheStamp = stamp;
   return store;
 }
 
@@ -522,6 +550,7 @@ function writeDnsSecretStore(store) {
   writeJsonAtomic(file, payload);
   dnsSecretStoreCache = { v: 1, cloudflare: payload.cloudflare || null };
   dnsSecretStoreCacheFile = file;
+  dnsSecretStoreCacheStamp = fileStamp(file);
   return payload;
 }
 

@@ -299,6 +299,11 @@ class AcmeManager {
   importCertificate({ domain, certPem, keyPem, source = 'server', serverHost = '', remoteCertPath = '', remoteKeyPath = '' }) {
     const primary = String(domain || '').trim().toLowerCase();
     if (!primary) return { ok: false, error: '缺少域名' };
+    /* 目录名兜底校验：域名只允许 [a-z0-9.-]（可带 *. 前缀），挡住 '.' / '..' / 路径分隔符，
+     * 否则 certFolder('..') === '..'，path.join(certsDir, '..') 会写到 userData 根目录。 */
+    if (primary === '.' || primary === '..' || !/^(\*\.)?[a-z0-9.-]+$/.test(primary)) {
+      return { ok: false, error: `域名「${primary}」不合法` };
+    }
     if (!certPem || !keyPem) return { ok: false, error: '证书或私钥内容为空' };
     let info = null;
     try {
@@ -487,6 +492,14 @@ class AcmeManager {
     const dir = entry && entry.folder
       ? path.join(this.certsDir, entry.folder)
       : path.join(this.certsDir, certFolder(domain));
+    /* 兜底断言：删除目标必须是 certsDir 的「子目录」，不能是 certsDir 本身（'.'）
+     * 也不能越界（'..' → userData 根目录）。certFolder('..') === '..'，
+     * path.join(certsDir, '..') 就是 userData 根——这里用 resolve 前置拦死。 */
+    const resolved = path.resolve(dir);
+    const root = path.resolve(this.certsDir);
+    if (resolved === root || !resolved.startsWith(root + path.sep)) {
+      return { ok: false, error: '拒绝删除证书目录之外的目标' };
+    }
     try {
       if (!fs.existsSync(dir)) {
         /* 目录本来就不在：不要回 ok + removed:true 骗调用方「删掉了」。

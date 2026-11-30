@@ -18,6 +18,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const https = require('node:https');
 const zlib = require('node:zlib');
+const crypto = require('node:crypto');
 const { app } = require('electron');
 const { ensureDir } = require('./util');
 
@@ -25,12 +26,42 @@ const { ensureDir } = require('./util');
 const FRP_VERSION = '0.61.0';
 const MAX_REDIRECTS = 5;
 
+/* 可选镜像前缀（例如 https://ghproxy.net/），给连不上 GitHub 的人留个口子，
+ * 但只允许 https：http 镜像会把下载链路降级成明文，可被中间人替换。 */
+function mirrorPrefix() {
+  let mirror = String(process.env.FRP_DOWNLOAD_MIRROR || '').trim();
+  if (!mirror || !mirror.toLowerCase().startsWith('https://')) return '';
+  while (mirror.endsWith('/')) mirror = mirror.slice(0, -1);
+  return mirror;
+}
+
 function releaseUrl(arch) {
   const base = `https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_${FRP_VERSION}_linux_${arch}.tar.gz`;
-  // 可选镜像前缀（例如 https://ghproxy.net/），给连不上 GitHub 的人留个口子，
-  // 但默认不内置任何第三方代理，避免把流量交给来路不明的服务。
-  const mirror = String(process.env.FRP_DOWNLOAD_MIRROR || '').trim();
-  return mirror ? `${mirror.replace(/\/+$/, '')}/${base}` : base;
+  const mirror = mirrorPrefix();
+  return mirror ? `${mirror}/${base}` : base;
+}
+
+function checksumsUrl() {
+  const base = `https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_${FRP_VERSION}_checksums.txt`;
+  const mirror = mirrorPrefix();
+  return mirror ? `${mirror}/${base}` : base;
+}
+
+/* 从官方 frp_<ver>_checksums.txt 取某个文件的 sha256（行格式：<64hex>  <文件名>）。 */
+function parseChecksum(file, filename) {
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    const idx = text.indexOf(filename);
+    if (idx < 0) return '';
+    const nl = String.fromCharCode(10);
+    const cr = String.fromCharCode(13);
+    const lineStart = Math.max(text.lastIndexOf(nl, idx), text.lastIndexOf(cr, idx)) + 1;
+    const line = text.slice(lineStart, idx);
+    const m = line.match(/[0-9a-fA-F]{64}/);
+    return m ? m[0].toLowerCase() : '';
+  } catch {
+    return '';
+  }
 }
 
 function cacheDir(arch) {
@@ -185,11 +216,29 @@ async function ensure(arch, options = {}) {
     return { ok: false, error: `下载 frps 失败：${got.error}。${manualHint(arch)}` };
   }
 
+  /* 供应链防线：下载完先核对官方 sha256 再解压上传。校验和不符说明 tar.gz 被篡改或损坏，
+   * 绝不能把这种二进制上传到服务器以 root 运行。 */
+  const sumsUrl = checksumsUrl();
+  const sumsTmp = path.join(dir, `frp_${FRP_VERSION}_checksums.txt`);
+  const gotSums = await download(sumsUrl, sumsTmp);
+  const expected = gotSums.ok ? parseChecksum(sumsTmp, `frp_${FRP_VERSION}_linux_${arch}.tar.gz`) : '';
+  try { fs.unlinkSync(sumsTmp); } catch { /* ignore */ }
+  if (!expected) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    const why = gotSums.ok ? '校验和文件里找不到该架构的记录' : `下载校验和失败：${gotSums.error}`;
+    return { ok: false, error: `${why}。${manualHint(arch)}` };
+  }
+
   let raw;
   try {
     raw = fs.readFileSync(tmp);
   } catch (e) {
     return { ok: false, error: `读取下载文件失败：${e.message}` };
+  }
+  const actual = crypto.createHash('sha256').update(raw).digest('hex');
+  if (actual !== expected) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    return { ok: false, error: `frps 下载校验失败（sha256 不匹配，已丢弃）。${manualHint(arch)}` };
   }
   const extracted = extractFromTarGz(raw);
   try { fs.unlinkSync(tmp); } catch { /* ignore */ }
@@ -204,4 +253,4 @@ async function ensure(arch, options = {}) {
   return { ok: true, path: target, source: 'download' };
 }
 
-module.exports = { FRP_VERSION, ensure, cacheDir, releaseUrl };
+module.exports = { FRP_VERSION, ensure, cacheDir, releaseUrl, checksumsUrl, mirrorPrefix, parseChecksum };

@@ -9,6 +9,7 @@
 
 const path = require('node:path');
 const { BrowserWindow, ipcMain, screen } = require('electron');
+const { pathToFileURL } = require('node:url');
 
 const WIDTH = 244;
 const MARGIN = 8; // 窗口四周留白，给阴影一点空间（透明窗口会裁掉外溢部分）
@@ -77,6 +78,12 @@ class TrayPanel {
     win.setAlwaysOnTop(true, 'pop-up-menu');
     win.setMenuBarVisibility(false);
     win.loadFile(this.rendererPath);
+    /* 托盘面板是纯本地面板：不导航、不开新窗（防御性，与主窗口同一条防线）。 */
+    win.webContents.on('will-navigate', (event, url) => {
+      if (url === pathToFileURL(this.rendererPath).href) return;
+      event.preventDefault();
+    });
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     // 点面板外面就收起。刚显示时的一次 blur 是抢焦点引起的，忽略掉。
     win.on('blur', () => {
       if (Date.now() - this.shownAt < 220) return;

@@ -231,6 +231,23 @@ function validConfigPath(value) {
   return /^\/[^\s]+\.(toml|ini)$/i.test(raw) ? raw : '';
 }
 
+/* nginx 配置路径白名单：只允许 /etc/nginx/ 或宝塔 vhost 目录。nginx 扫描返回的路径
+ * 来自远端机器，先规范化 ./ 与 ../ 再判，否则 /etc/nginx/../../tmp/x 能逃出白名单，
+ * 后续 cat / sed 就会动到 nginx 目录之外的任意文件。返回规范化后的路径（调用方拿它去读写）。 */
+function validNginxConfPath(value) {
+  const raw = String(value || '').trim();
+  if (!raw.startsWith('/')) return '';
+  const parts = [];
+  for (const seg of raw.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') parts.pop();
+    else parts.push(seg);
+  }
+  const resolved = `/${parts.join('/')}`;
+  if (resolved.startsWith('/etc/nginx/') || resolved.startsWith('/www/server/panel/vhost/')) return resolved;
+  return '';
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -298,6 +315,8 @@ class ServerSession {
     // 建立后才异步到达，用代数判断「这事件还属于当前连接吗」，避免旧连接的
     // close 把新连接的 connected 误清成 false（进而让新会话无法开 PTY）。
     this._connGen = 0;
+    // 在途 connect 的 settle 函数：disconnect() 时调用它把悬挂的 Promise 了结。
+    this._pendingConnect = null;
   }
 
   async connect({ host, port = 22, username, password, timeout = 15000, onHostKey = null }) {
@@ -308,8 +327,10 @@ class ServerSession {
       const done = (result) => {
         if (settled) return;
         settled = true;
+        if (this._pendingConnect === done) this._pendingConnect = null;
         resolve(result);
       };
+      this._pendingConnect = done;
       const client = new Client();
       this.client = client;
       this.host = host;
@@ -380,6 +401,14 @@ class ServerSession {
 
   disconnect() {
     this.closeShell();
+    /* 有在途 connect 时先把它 settle 成「已取消」：否则旧 Promise 永远悬挂，
+     * 等在 await serverSession.connect() 上的 server:connect 处理器永远不返回，
+     * 连 sessionEpoch 的 stale 检查都走不到。 */
+    if (this._pendingConnect) {
+      const pending = this._pendingConnect;
+      this._pendingConnect = null;
+      pending({ ok: false, error: '连接已取消', cancelled: true });
+    }
     if (this.client) {
       try { this.client.end(); } catch { /* ignore */ }
     }
@@ -463,27 +492,50 @@ class ServerSession {
     return true;
   }
 
-  exec(command, timeout = 15000) {
+  /* exec 的三个加固点：①stdin 传内容，避免 token/私钥进远端 argv（ps 可见）；
+   * ②超时/结束时 close 流，别把 SSH channel 挂到远端命令跑完；
+   * ③stdout/stderr 各设上限，防单条命令把内存顶爆。 */
+  exec(command, timeout = 15000, options = {}) {
     if (!this.connected || !this.client) {
       return Promise.resolve({ ok: false, code: -1, stdout: '', stderr: '尚未连接服务器' });
     }
+    const stdinData = options && options.stdin !== undefined && options.stdin !== null ? String(options.stdin) : null;
+    const cap = Number(options && options.maxOutputBytes) > 0 ? Number(options.maxOutputBytes) : 4 * 1024 * 1024;
     return new Promise((resolve) => {
       let settled = false;
+      let channel = null;
+      let stdout = '';
+      let stderr = '';
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      const closeChannel = () => { if (channel) { try { channel.close(); } catch { /* ignore */ } } };
       const done = (result) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        closeChannel();
         resolve(result);
       };
-      const timer = setTimeout(() => done({ ok: false, code: -1, stdout: '', stderr: '命令执行超时' }), timeout);
+      const timer = setTimeout(() => done({ ok: false, code: -1, stdout, stderr: '命令执行超时' }), timeout);
       this.client.exec(command, { pty: false }, (err, stream) => {
+        if (settled) { if (!err && stream) { try { stream.close(); } catch { /* ignore */ } } return; }
         if (err) return done({ ok: false, code: -1, stdout: '', stderr: friendlyError(err) });
-        let stdout = '';
-        let stderr = '';
-        stream.on('data', (data) => { stdout += data.toString('utf8'); });
-        stream.stderr.on('data', (data) => { stderr += data.toString('utf8'); });
-        stream.on('close', (code) => done({ ok: code === 0, code, stdout, stderr }));
-        stream.on('error', (streamErr) => done({ ok: false, code: -1, stdout, stderr: String(streamErr) }));
+        channel = stream;
+        stream.on('data', (data) => {
+          if (stdoutBytes >= cap) return;
+          const chunk = data.toString('utf8');
+          stdoutBytes += Buffer.byteLength(chunk);
+          stdout += chunk;
+        });
+        stream.stderr.on('data', (data) => {
+          if (stderrBytes >= cap) return;
+          const chunk = data.toString('utf8');
+          stderrBytes += Buffer.byteLength(chunk);
+          stderr += chunk;
+        });
+        stream.on('close', (code) => { channel = null; done({ ok: code === 0, code, stdout, stderr }); });
+        stream.on('error', (streamErr) => { channel = null; done({ ok: false, code: -1, stdout, stderr: String(streamErr) }); });
+        if (stdinData !== null) stream.end(stdinData);
       });
     });
   }
@@ -844,7 +896,7 @@ class ServerSession {
 
     const tmpConfig = '/tmp/frps-console-frps.toml';
     const base64 = Buffer.from(content, 'utf8').toString('base64');
-    result = await this.exec(`printf %s ${base64} | base64 -d > ${tmpConfig}`, 15000);
+    result = await this.exec(`base64 -d > ${tmpConfig}`, 15000, { stdin: `${base64}\n` });
     if (!result.ok) return { ok: false, error: `写入临时配置失败：${(result.stderr || '未知错误').trim()}`, steps };
 
     const verify = await this.exec(`${shellQuote(binary)} verify -c ${tmpConfig}`, 15000);
@@ -916,7 +968,7 @@ class ServerSession {
       ].join('\n');
       const unitB64 = Buffer.from(unit, 'utf8').toString('base64');
       const tmpUnit = '/tmp/frps-console-frps.service';
-      result = await this.exec(`printf %s ${unitB64} | base64 -d > ${tmpUnit} && ${prefix}install -m 644 ${tmpUnit} /etc/systemd/system/${serviceName}.service && rm -f ${tmpUnit}`, 15000);
+      result = await this.exec(`base64 -d > ${tmpUnit} && ${prefix}install -m 644 ${tmpUnit} /etc/systemd/system/${shellQuote(serviceName)}.service && rm -f ${tmpUnit}`, 15000, { stdin: `${unitB64}\n` });
       if (!result.ok) return { ok: false, error: `创建 systemd 服务失败：${(result.stderr || '权限不足').trim()}`, steps };
       rollback.unitInstalled = true;
       rollback.serviceName = serviceName;
@@ -1029,7 +1081,7 @@ class ServerSession {
       await this.sudoSystemctl('stop', shellQuote(serviceName)).catch(() => {});
       report(`禁用并删除 ${serviceName}.service`);
       await this.exec(`${prefix}systemctl disable ${shellQuote(serviceName)} 2>/dev/null || true`, 10000);
-      await this.exec(`${prefix}rm -f /etc/systemd/system/${serviceName}.service`, 10000);
+      await this.exec(`${prefix}rm -f /etc/systemd/system/${shellQuote(serviceName)}.service`, 10000);
       await this.exec(`${prefix}systemctl daemon-reload`, 12000);
     }
     if (this.info && this.info.processAlive && this.info.pids && this.info.pids.length) {
@@ -1682,8 +1734,8 @@ class ServerSession {
     const keyB64 = Buffer.from(fs.readFileSync(keyPath, 'utf8'), 'utf8').toString('base64');
     const tmpCert = '/tmp/frp-console-cert.pem';
     const tmpKey = '/tmp/frp-console-key.pem';
-    await this.exec(`printf %s ${certB64} | base64 -d > ${tmpCert}`, 15000);
-    await this.exec(`printf %s ${keyB64} | base64 -d > ${tmpKey}`, 15000);
+    await this.exec(`base64 -d > ${tmpCert}`, 15000, { stdin: `${certB64}\n` });
+    await this.exec(`base64 -d > ${tmpKey}`, 15000, { stdin: `${keyB64}\n` });
     const c = await this.exec(`${prefix}install -m 644 ${tmpCert} ${shellQuote(dir)}/fullchain.pem`, 10000);
     const k = await this.exec(`${prefix}install -m 600 ${tmpKey} ${shellQuote(dir)}/key.pem`, 10000);
     await this.exec(`rm -f ${tmpCert} ${tmpKey} 2>/dev/null || true`, 6000);
@@ -1874,15 +1926,22 @@ class ServerSession {
    * reload 失败会自动搬回原处。 */
   async deleteRemoteCert({ certPath, keyPath, force = false } = {}) {
     if (!this.connected) return { ok: false, error: '尚未连接服务器' };
-    const cert = String(certPath || '').trim();
-    const key = String(keyPath || '').trim();
-    if (!cert) return { ok: false, error: '缺少证书路径' };
-    if (/^\/etc\/letsencrypt\//.test(cert)) {
+    const certInput = String(certPath || '').trim();
+    const keyInput = String(keyPath || '').trim();
+    if (!certInput) return { ok: false, error: '缺少证书路径' };
+    if (/^\/etc\/letsencrypt\//.test(certInput)) {
       return { ok: false, error: '这张证书由 certbot 托管，请在服务器执行 certbot delete --cert-name <域名>（直接删文件会让续期配置变成死链）' };
     }
-    const ALLOWED = /^\/(etc\/nginx|www\/server\/panel\/vhost\/cert)\//;
-    if (!ALLOWED.test(cert)) return { ok: false, error: `拒绝删除白名单之外的路径：${cert}` };
-    if (key && !ALLOWED.test(key)) return { ok: false, error: `拒绝删除白名单之外的路径：${key}` };
+    /* 先规范化 ../，再套更窄的删除白名单（vhost 只允许 cert 子目录），
+     * 否则 /etc/nginx/../../etc/x 能绕过检查被 mv 走。 */
+    const cert = validNginxConfPath(certInput);
+    if (!cert || !/^\/(etc\/nginx\/|www\/server\/panel\/vhost\/cert\/)/.test(cert)) {
+      return { ok: false, error: `拒绝删除白名单之外的路径：${certInput}` };
+    }
+    const key = keyInput ? validNginxConfPath(keyInput) : '';
+    if (keyInput && (!key || !/^\/(etc\/nginx\/|www\/server\/panel\/vhost\/cert\/)/.test(key))) {
+      return { ok: false, error: `拒绝删除白名单之外的路径：${keyInput}` };
+    }
     /* force=true 是「用户明确知道后果，仍然要删」：跳过引用检查，且重载失败也不回滚
      * （文件都删了再搬回去没有意义）。前端的默认路径永远是 force=false。 */
     if (!force) {
@@ -1996,7 +2055,7 @@ class ServerSession {
     ].join('\n');
     const b64 = Buffer.from(script, 'utf8').toString('base64');
     const tmp = '/tmp/frp-console-tidy-backups.sh';
-    await this.exec(`printf %s ${b64} | base64 -d > ${tmp} 2>/dev/null`, 10000);
+    await this.exec(`base64 -d > ${tmp} 2>/dev/null`, 10000, { stdin: `${b64}\n` });
     await this.exec(`${prefix}sh ${tmp} >/dev/null 2>&1 || true`, 15000);
     await this.exec(`rm -f ${tmp} 2>/dev/null || true`, 6000);
     await this.pruneNginxBackups(prefix);
@@ -2189,7 +2248,7 @@ class ServerSession {
     const conf = mergeNginxConf(String(current.stdout || ''), { domains, blocks: [block80, block443] });
     const b64 = Buffer.from(conf, 'utf8').toString('base64');
     const tmp = '/tmp/frp-console-nginx.conf';
-    await this.exec(`printf %s ${b64} | base64 -d > ${tmp}`, 15000);
+    await this.exec(`base64 -d > ${tmp}`, 15000, { stdin: `${b64}\n` });
     const install = await this.exec(`${prefix}install -m 644 ${tmp} ${shellQuote(confPath)}`, 10000);
     await this.exec(`rm -f ${tmp} 2>/dev/null || true`, 6000);
     if (!install.ok) {
@@ -2285,7 +2344,7 @@ class ServerSession {
     const backup = bak.ok ? bak.backup : '';
     const b64 = Buffer.from(stripped.text, 'utf8').toString('base64');
     const tmp = '/tmp/frp-console-nginx.repair.conf';
-    await this.exec(`printf %s ${b64} | base64 -d > ${tmp}`, 15000);
+    await this.exec(`base64 -d > ${tmp}`, 15000, { stdin: `${b64}\n` });
     const install = await this.exec(`${prefix}install -m 644 ${tmp} ${shellQuote(confPath)}`, 10000);
     await this.exec(`rm -f ${tmp} 2>/dev/null || true`, 6000);
     if (!install.ok) {
@@ -2306,9 +2365,9 @@ class ServerSession {
    * 体检报出「其它站点配置引用了不存在的证书」时，光给路径用户没法判断该不该动。 */
   async readConfAround({ file, paths = [], context = 6 } = {}) {
     if (!this.connected) return { ok: false, error: '尚未连接服务器' };
-    const target = String(file || '').trim();
-    if (!/^\/(etc\/nginx|www\/server\/panel\/vhost)\//.test(target)) {
-      return { ok: false, error: `只支持查看 nginx 目录下的配置：${target}` };
+    const target = validNginxConfPath(file);
+    if (!target) {
+      return { ok: false, error: `只支持查看 nginx 目录下的配置：${String(file || '').trim()}` };
     }
     const needles = (Array.isArray(paths) ? paths : []).map((p) => String(p || '').trim()).filter(Boolean);
     const cat = await this.exec(`cat ${shellQuote(target)} 2>/dev/null || true`, 12000);
@@ -2332,9 +2391,9 @@ class ServerSession {
    * 注释掉既解除了悬空引用，又把原文留在文件里，用户随时能改回来。 */
   async commentCertRef({ file, paths = [] } = {}) {
     if (!this.connected) return { ok: false, error: '尚未连接服务器' };
-    const target = String(file || '').trim();
-    if (!/^\/(etc\/nginx|www\/server\/panel\/vhost)\//.test(target)) {
-      return { ok: false, error: `只支持修改 nginx 目录下的配置：${target}` };
+    const target = validNginxConfPath(file);
+    if (!target) {
+      return { ok: false, error: `只支持修改 nginx 目录下的配置：${String(file || '').trim()}` };
     }
     const needles = (Array.isArray(paths) ? paths : []).map((p) => String(p || '').trim()).filter(Boolean);
     if (!needles.length) return { ok: false, error: '没有指定要处理的证书路径' };
@@ -2360,7 +2419,7 @@ class ServerSession {
     const backup = bak.ok ? bak.backup : '';
     const b64 = Buffer.from(next.join('\n'), 'utf8').toString('base64');
     const tmp = '/tmp/frp-console-nginx.comment.conf';
-    await this.exec(`printf %s ${b64} | base64 -d > ${tmp}`, 15000);
+    await this.exec(`base64 -d > ${tmp}`, 15000, { stdin: `${b64}\n` });
     const install = await this.exec(`${prefix}install -m 644 ${tmp} ${shellQuote(target)}`, 10000);
     await this.exec(`rm -f ${tmp} 2>/dev/null || true`, 6000);
     if (!install.ok) {
@@ -2400,7 +2459,7 @@ class ServerSession {
     const backup = bak.ok ? bak.backup : '';
     const b64 = Buffer.from(stripped.text, 'utf8').toString('base64');
     const tmp = '/tmp/frp-console-nginx.strip.conf';
-    await this.exec(`printf %s ${b64} | base64 -d > ${tmp}`, 15000);
+    await this.exec(`base64 -d > ${tmp}`, 15000, { stdin: `${b64}\n` });
     const install = await this.exec(`${prefix}install -m 644 ${tmp} ${shellQuote(confPath)}`, 10000);
     await this.exec(`rm -f ${tmp} 2>/dev/null || true`, 6000);
     if (!install.ok) {
@@ -2531,7 +2590,7 @@ class ServerSession {
     const ext = /\.ini$/i.test(this.configPath) ? 'ini' : 'toml';
     const remoteTmp = `/tmp/frps-console-new.${ext}`;
     const base64 = Buffer.from(content, 'utf8').toString('base64');
-    const writeResult = await this.exec(`printf %s ${base64} | base64 -d > ${remoteTmp}`, 12000);
+    const writeResult = await this.exec(`base64 -d > ${remoteTmp}`, 12000, { stdin: `${base64}\n` });
     if (!writeResult.ok) return { ok: false, error: writeResult.stderr || '写入临时文件失败' };
 
     const verifyCommand = await this.verifyCommandFor(remoteTmp);
@@ -2626,7 +2685,7 @@ class ServerSession {
     }
 
     if (info.hasUnit && info.serviceName) {
-      const result = await this.sudoSystemctl(action, info.serviceName);
+      const result = await this.sudoSystemctl(action, shellQuote(info.serviceName));
       if (!result.ok) {
         return { ok: false, error: `${actionText}失败：${explainServiceError((result.stderr || result.stdout || '请确认当前账户有 systemctl 权限').trim(), info.serviceName || 'frps')}` };
       }
@@ -2810,4 +2869,4 @@ function explainFsError(text) {
 }
 module.exports = {
   explainFsError,
-  explainServiceError, ServerSession, parseServiceUnits, rankServiceUnits, parsePortInput, removeServerBlocks, ufwAllowsPort, parseCertRefs, parseMissingPaths, mergeNginxConf, nginxServerBlockSpans, maskedUnitFromUnitFiles, pickFailureLine };
+  explainServiceError, shellQuote, validNginxConfPath, ServerSession, parseServiceUnits, rankServiceUnits, parsePortInput, removeServerBlocks, ufwAllowsPort, parseCertRefs, parseMissingPaths, mergeNginxConf, nginxServerBlockSpans, maskedUnitFromUnitFiles, pickFailureLine };

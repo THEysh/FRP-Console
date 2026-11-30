@@ -2851,7 +2851,9 @@ async function openShellTerm() {
     const fit = new FitCtor();
     term.loadAddon(fit);
     if (window.WebLinksAddon && window.WebLinksAddon.WebLinksAddon) {
-      term.loadAddon(new window.WebLinksAddon.WebLinksAddon());
+      term.loadAddon(new window.WebLinksAddon.WebLinksAddon((event, uri) => {
+        if (uri) FRP.openUrl(uri);
+      }));
     }
     st.term = term;
     st.fit = fit;
@@ -3004,6 +3006,10 @@ async function checkRemotePortUI() {
 }
 
 function renderServer(force = false) {
+  /* 视图卫兵：renderServer 只该在「服务器」页生效。后台回调（SSH 终端关闭、健康检查、
+   * 切换进度）可能在用户已切到概览/日志/证书页时触发，直接重写 #view 会把用户顶回服务器页，
+   * 造成 S.view 与 DOM 不一致。 */
+  if (S.view !== 'server') return;
   if (!S.server.loaded) {
     $('#view').innerHTML = `<div class="view"><section class="card"><div class="empty"><span class="spinner"></span><h3>正在读取服务器连接状态</h3><p>请稍候…</p></div></section></div>`;
     return;
@@ -6662,7 +6668,7 @@ async function handleAction(act, dataset, btn) {
         if (S.server.firewallBusy) break;
         const okConfirm = await confirmDialog({
           title: '删除防火墙规则',
-          body: `将从防火墙删除以下 ${specs.length} 条规则：${specs.map((s) => s).join('、')}。删除后这些端口将不再被放行，可能影响 frps 或代理的公网访问。确定继续吗？`,
+          body: `将从防火墙删除以下 ${specs.length} 条规则：${specs.map((s) => esc(s)).join('、')}。删除后这些端口将不再被放行，可能影响 frps 或代理的公网访问。确定继续吗？`,
           confirmText: '删除规则',
           cancelText: '取消',
           danger: true,
@@ -7192,7 +7198,7 @@ async function handleAction(act, dataset, btn) {
         if (!certPath) { toast('warn', '缺少证书路径', '重新扫描服务器后再试'); break; }
         const okImport = await confirmDialog({
           title: `把 ${domain || certPath} 导入本机？`,
-          body: `会把服务器上的证书与私钥复制到本机证书库（userData\\certs）。不改动服务器上的任何文件。\n\n证书：${certPath}\n私钥：${keyPath || '（无）'}`,
+          body: `会把服务器上的证书与私钥复制到本机证书库（userData\\certs）。不改动服务器上的任何文件。\n\n证书：${esc(certPath)}\n私钥：${esc(keyPath) || '（无）'}`,
           confirmText: '导入',
         });
         if (!okImport) break;
@@ -7209,7 +7215,7 @@ async function handleAction(act, dataset, btn) {
         if (!domain) break;
         const okIssue = await confirmDialog({
           title: `用 ACME 重新签发 ${domain}？`,
-          body: `会用本机已配置的 DNS 验证渠道（Cloudflare Token）走 Let's Encrypt DNS-01 重新签一张 ${domain} 的证书，并保存到本机证书库。如果这张证书是宝塔/certbot 在用的，签完还需要点「部署到 nginx」才会替换线上证书。`,
+          body: `会用本机已配置的 DNS 验证渠道（Cloudflare Token）走 Let's Encrypt DNS-01 重新签一张 ${esc(domain)} 的证书，并保存到本机证书库。如果这张证书是宝塔/certbot 在用的，签完还需要点「部署到 nginx」才会替换线上证书。`,
           confirmText: '签发',
         });
         if (!okIssue) break;
@@ -7230,7 +7236,7 @@ async function handleAction(act, dataset, btn) {
         const okDel = await confirmDialog({
           title: `从服务器删除 ${domain || certPath}？`,
           danger: true,
-          body: `将从服务器删除下面这些文件（删除前会自动检查有没有站点还在引用）：\n\n${files.map((f) => `· ${f}`).join('\n')}\n\n文件会先移进服务器 /tmp 下的回收目录，nginx 校验通过后重载；如果弄错了可以从那里搬回来。`,
+          body: `将从服务器删除下面这些文件（删除前会自动检查有没有站点还在引用）：\n\n${files.map((f) => `· ${esc(f)}`).join('\n')}\n\n文件会先移进服务器 /tmp 下的回收目录，nginx 校验通过后重载；如果弄错了可以从那里搬回来。`,
           confirmText: '删除',
         });
         if (!okDel) break;

@@ -164,14 +164,28 @@ Var /GLOBAL FrpOldInstDir
     !insertmacro FrpSetStatus "正在备份已有配置与文件…"
 
     ; 上一次升级如果半路失败（解压中断、被杀、断电），用户文件还留在 upgrade-rescue
-    ; 里、而旧安装目录是空的。这种时候先放回去，否则下面那句 RMDir 会把它删干净。
+    ; 里、而旧安装目录是空的。这种时候先全部放回去，否则下面那句 RMDir 会把它删干净。
     IfFileExists "$FrpRescueDir\frpc.exe" 0 frp_rescue_prev_toml
       IfFileExists "$FrpOldInstDir\frpc.exe" frp_rescue_prev_toml
         CopyFiles /SILENT "$FrpRescueDir\frpc.exe" "$FrpOldInstDir"
     frp_rescue_prev_toml:
-    IfFileExists "$FrpRescueDir\frpc.toml" 0 frp_rescue_wipe
-      IfFileExists "$FrpOldInstDir\frpc.toml" frp_rescue_wipe
+    IfFileExists "$FrpRescueDir\frpc.toml" 0 frp_rescue_prev_backups
+      IfFileExists "$FrpOldInstDir\frpc.toml" frp_rescue_prev_backups
         CopyFiles /SILENT "$FrpRescueDir\frpc.toml" "$FrpOldInstDir"
+    frp_rescue_prev_backups:
+    IfFileExists "$FrpRescueDir\frp-console-backups\*.*" 0 frp_rescue_prev_data
+      IfFileExists "$FrpOldInstDir\frp-console-backups\*.*" frp_rescue_prev_data
+        Rename "$FrpRescueDir\frp-console-backups" "$FrpOldInstDir\frp-console-backups"
+        IfErrors 0 frp_rescue_prev_data
+          CreateDirectory "$FrpOldInstDir\frp-console-backups"
+          CopyFiles /SILENT /r "$FrpRescueDir\frp-console-backups\*.*" "$FrpOldInstDir\frp-console-backups"
+    frp_rescue_prev_data:
+    IfFileExists "$FrpRescueDir\frp-console-data\*.*" 0 frp_rescue_wipe
+      IfFileExists "$FrpOldInstDir\frp-console-data\*.*" frp_rescue_wipe
+        Rename "$FrpRescueDir\frp-console-data" "$FrpOldInstDir\frp-console-data"
+        IfErrors 0 frp_rescue_wipe
+          CreateDirectory "$FrpOldInstDir\frp-console-data"
+          CopyFiles /SILENT /r "$FrpRescueDir\frp-console-data\*.*" "$FrpOldInstDir\frp-console-data"
 
     frp_rescue_wipe:
     RMDir /r "$FrpRescueDir"
@@ -206,6 +220,12 @@ Var /GLOBAL FrpOldInstDir
       StrCpy $FrpRescueDone "1"
       ClearErrors
       Rename "$FrpOldInstDir\frp-console-data" "$FrpRescueDir\frp-console-data"
+      IfErrors 0 frp_rescue_end
+        CreateDirectory "$FrpRescueDir\frp-console-data"
+        CopyFiles /SILENT /r "$FrpOldInstDir\frp-console-data\*.*" "$FrpRescueDir\frp-console-data"
+        IfErrors 0 frp_rescue_end
+          DetailPrint "数据目录 frp-console-data 被占用且无法复制，中止升级以保护密文库"
+          Abort "frp-console-data 抢救失败"
 
     frp_rescue_end:
 

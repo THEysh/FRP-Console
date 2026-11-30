@@ -30,6 +30,7 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const { execFile } = require('node:child_process');
+const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Tray, Menu, nativeImage, Notification, powerMonitor } = require('electron');
 
 app.setName('frp-console');
@@ -98,6 +99,19 @@ function withOutboundHint(message, what) {
     return `${text}\n\n${outboundHint(what)}`;
   }
   return text;
+}
+
+/* 只认 http/https 外链：window.open / 终端链接 / 任何新窗都要先过这里，非 http/https 一律不放行。
+ * （直接写 /^https?:/i + new URL 解析，避免正则里出现 \/ 的转义歧义。） */
+function isSafeHttpUrl(value) {
+  const raw = String(value || '');
+  if (!/^https?:/i.test(raw)) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 const assetsDir = path.join(__dirname, '..', '..', 'assets');
@@ -1357,6 +1371,19 @@ function createWindow() {
   });
   win.removeMenu();
   win.loadFile(rendererPath);
+
+  /* 导航与新窗拦截：本应用渲染层只在 file:// 的 index.html 下运行，任何其它导航/新窗都是异常。
+   * 不拦的话，xterm WebLinksAddon 的 window.open、或任何 <a> 都会创建继承 preload 的子窗口，
+   * 远端页面直接拿到 window.FRP 的全部能力（写 frpc.toml、启停隧道、开 root shell）。 */
+  win.webContents.on('will-navigate', (event, url) => {
+    const appUrl = pathToFileURL(rendererPath).href;
+    if (url === appUrl || url.startsWith(appUrl + '#')) return; // 允许刷新 / 自身锚点
+    event.preventDefault();
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (isSafeHttpUrl(url)) shell.openExternal(url).catch(() => {});
+    return { action: 'deny' };
+  });
 
   if (process.env.FRP_CONSOLE_DEBUG) {
     win.webContents.on('console-message', (event, level, message, line, sourceId) => {
@@ -4717,6 +4744,11 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     if (conn.id === settings.activeConnectionId) return ok({ changed: false, connections: connectionList() });
     /* 跨越切换的异步（启动/停止）结果一律作废，别写进新连接的界面与状态。 */
     bumpConnectionEpoch();
+    /* 切换连接 = 换「当前上下文」：任何在途的 server:connect / 服务器读取都必须作废。
+     * 原来只在「已连着 SSH 且主机不同」时才 bumpSessionEpoch，于是「自动连接 B 期间切到 C」时，
+     * B 的 server:connect 在 SSH 握手完成后仍能通过 sessionEpoch 校验，把 activeServerId /
+     * sessionServerId / serverConfig 顶回 B，甚至把 B 的地址 Token 写进 C 的本机 frpc.toml。 */
+    bumpSessionEpoch();
     /* 1.2.227：切换当前连接 = 切换「当前查看的服务器」。
      * SSH 会话如果还连着上一台机器，必须断开——否则页面会把 A 的运行状态挂到 B 的名字下面。 */
     let droppedHost = '';
@@ -4728,7 +4760,6 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
         serverSession.disconnect();
         sessionServerId = '';
         serverConfig = { path: '', content: '', summary: null, error: '' };
-        bumpSessionEpoch();
         send('server:session-changed', { connected: false });
       }
     }
@@ -6601,6 +6632,7 @@ function domainOwners(domain) {
   ipcMain.handle('cert:remove', async (event, payload = {}) => {
     const domain = String((payload && payload.domain) || '').trim();
     if (!domain) return fail('缺少域名');
+    if (domain === '.' || domain === '..' || !/^(\*\.)?[a-z0-9.-]+$/.test(domain.toLowerCase())) return fail(`域名「${domain}」不合法`);
     /* 删本机证书前先看有没有代理在用它的文件：https2http/https2https 的 crtPath/keyPath
      * 指向就是这张证书，删了之后 frpc 会拒绝加载整份配置（所有代理一起起不来）。
      * 只提示+要求确认，不硬拦：用户可能就是要先删证书再改代理。 */

@@ -375,9 +375,19 @@ class FrpcManager extends EventEmitter {
      * 「第 1 次重连成功」紧接着又退出、之后每次都因端口占用失败。
      * 所以在这一层再补几次重试，把「上一秒还是我们自己的进程」这段时间熬过去。 */
     let result = await this.spawnManaged();
-    for (let i = 0; i < 8 && result && result.ok === false && /管理端口|Only one usage/i.test(String(result.error || '')); i += 1) {
+    /* 端口冲突（"Only one usage"）重试：waitForApi 现在会随子进程秒退立即失败，
+     * 这里把重试上限从 8 降到 3、总时长封顶 10 秒，避免启动/停止/删除连接卡上百秒。 */
+    const retryStarted = Date.now();
+    let retries = 0;
+    while (
+      retries < 3 &&
+      result && result.ok === false &&
+      /管理端口|Only one usage/i.test(String(result.error || '')) &&
+      Date.now() - retryStarted < 10000
+    ) {
       await sleep(2000);
       this.lastExit = null;
+      retries += 1;
       result = await this.spawnManaged();
     }
     return result;
@@ -506,7 +516,7 @@ class FrpcManager extends EventEmitter {
       this.refresh().catch(() => {});
     });
 
-    const up = await this.waitForApi(12000);
+    const up = await this.waitForApi(12000, true, true);
     if (!up.ok) {
       const detail = up.error;
       if (this.isChildAlive) {
@@ -547,9 +557,14 @@ class FrpcManager extends EventEmitter {
     return { ok: true, forced: true };
   }
 
-  async waitForApi(timeout = 15000, expect = true) {
+  async waitForApi(timeout = 15000, expect = true, childAlive = false) {
     const started = Date.now();
     while (Date.now() - started < timeout) {
+      /* 托管模式下进程秒退（端口冲突 / 配置错误）：别傻等到超时，
+       * 立即把失败原因带回去，否则 spawnManaged 的重试会拖成上百秒。 */
+      if (childAlive && !this.isChildAlive) {
+        return { ok: false, error: (this.lastExit && this.lastExit.error) || 'frpc 进程已退出' };
+      }
       try {
         await this.api('/api/status', { timeout: 1200 });
         if (expect) {

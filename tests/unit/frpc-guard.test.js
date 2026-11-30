@@ -76,3 +76,25 @@ test('stop 在启动进行中调用时，会等启动落地再停', async () => 
   await Promise.allSettled([started, stopped]);
   assert.deepEqual(order, ['start:begin', 'start:end', 'stop'], '停止必须排在启动完成之后');
 });
+
+test('waitForApi：托管模式子进程已退时立即失败，不傻等到超时', async () => {
+  const m = manager();
+  m.child = null; // 进程已退（isChildAlive → false）
+  m.lastExit = { error: 'Only one usage of each socket address' };
+  const t0 = Date.now();
+  const r = await m.waitForApi(8000, true, true);
+  const elapsed = Date.now() - t0;
+  assert.equal(r.ok, false);
+  assert.match(r.error, /Only one usage/);
+  assert.ok(elapsed < 1000, `应快速返回而非等满 8 秒，实际 ${elapsed}ms`);
+});
+
+test('waitForApi：未开启 childAlive 检查时不受影响（服务模式）', async () => {
+  const m = manager();
+  m.child = null;
+  m.lastExit = { error: 'Only one usage' };
+  // 服务模式无子进程：childAlive=false，应照常走轮询；这里用小超时验证它不会立即 return。
+  const r = await m.waitForApi(150, true, false);
+  assert.equal(r.ok, false);
+  assert.ok(r.error, '会等到超时并返回超时错误');
+});
