@@ -2756,18 +2756,110 @@ class ServerSession {
     if (!this.connected) return { ok: false, error: '尚未连接服务器' };
     const count = Math.min(1000, Math.max(10, Number(lines) || 200));
     const info = this.info || {};
-    const journal = info.hasUnit && info.serviceName
-      ? await this.exec(`journalctl -u ${shellQuote(info.serviceName)} -n ${count} --no-pager 2>/dev/null`, 15000)
-      : { ok: false, stdout: '' };
-    if (journal.ok && journal.stdout.trim()) return { ok: true, source: `journalctl -u ${info.serviceName}`, content: journal.stdout };
-    if (info.docker && info.docker.name) {
-      const dockerLog = await this.exec(`docker logs --tail ${count} ${shellQuote(info.docker.name)} 2>&1`, 15000);
-      if (dockerLog.ok && dockerLog.stdout.trim()) return { ok: true, source: `docker logs ${info.docker.name}`, content: dockerLog.stdout };
+
+    /* 1) journalctl：已做过 inspect() 时直接用 info.serviceName；
+     *    「实时日志」页按需建的短期 SSH 会话没有跑过 inspect()（info 为空），
+     *    此时先快查默认 frps 单元，无输出再按 systemctl list-units 轻量探测实际 unit 名。 */
+    const triedUnits = new Set();
+    const tryJournal = async (unit) => {
+      const name = String(unit || '').trim();
+      if (!name || triedUnits.has(name)) return null;
+      triedUnits.add(name);
+      const r = await this.exec(`journalctl -u ${shellQuote(name)} -n ${count} --no-pager 2>/dev/null`, 15000);
+      if (r.ok && hasRealJournalOutput(r.stdout)) {
+        return { ok: true, source: `journalctl -u ${name}`, content: r.stdout };
+      }
+      return null;
+    };
+
+    if (info.hasUnit && info.serviceName) {
+      const hit = await tryJournal(info.serviceName);
+      if (hit) return hit;
+    } else if (!info.hasUnit) {
+      const hitDefault = await tryJournal('frps');
+      if (hitDefault) return hitDefault;
+      const unitsRes = await this.exec(
+        "systemctl list-units --type=service --all --no-pager --no-legend 'frp*' 2>/dev/null",
+        10000,
+      );
+      if (unitsRes.ok && unitsRes.stdout.trim()) {
+        const ranked = rankServiceUnits(parseServiceUnits(unitsRes.stdout));
+        for (const candidate of ranked.slice(0, 3)) {
+          const hitDiscovered = await tryJournal(candidate.unit);
+          if (hitDiscovered) return hitDiscovered;
+        }
+      }
     }
-    const tail = await this.exec(`tail -n ${count} /var/log/frps.log 2>/dev/null || tail -n ${count} /var/log/frps/frps.log 2>/dev/null`, 12000);
-    if (tail.ok && tail.stdout.trim()) return { ok: true, source: 'frps.log', content: tail.stdout };
+
+    /* 2) Docker 容器日志：info.docker 未知时轻量探测名称或镜像含 frps 的容器。 */
+    let dockerName = info.docker && info.docker.name ? String(info.docker.name).trim() : '';
+    if (!dockerName && !info.docker) {
+      const ps = await this.exec("docker ps --format '{{.Names}}\\t{{.Image}}' 2>/dev/null", 8000);
+      if (ps.ok && ps.stdout.trim()) {
+        for (const raw of ps.stdout.split(/\r?\n/)) {
+          const [name = '', image = ''] = raw.split('\t');
+          const combined = `${name} ${image}`.toLowerCase();
+          if (combined.includes('frps') || (combined.includes('frp') && !combined.includes('frpc'))) {
+            dockerName = name.trim();
+            break;
+          }
+        }
+      }
+    }
+    if (dockerName) {
+      const dockerLog = await this.exec(`docker logs --tail ${count} ${shellQuote(dockerName)} 2>&1`, 15000);
+      if (dockerLog.ok && dockerLog.stdout.trim()) {
+        return { ok: true, source: `docker logs ${dockerName}`, content: dockerLog.stdout };
+      }
+    }
+
+    /* 3) 日志文件兜底：优先读 frps 配置里声明的 log.to / log_file，再试常见日志路径。 */
+    const fileCandidates = [];
+    const cfgCandidates = [
+      info.configPath || '',
+      '/etc/frp/frps.toml',
+      '/etc/frp/frps.ini',
+      '/opt/frp/frps.toml',
+    ].filter(Boolean);
+    const cfgProbe = await this.exec(
+      `for c in ${cfgCandidates.map(shellQuote).join(' ')}; do if [ -r "$c" ]; then grep -E '^[[:space:]]*(log\\.to|to|log_file)[[:space:]]*=' "$c" 2>/dev/null | head -n 5; break; fi; done`,
+      8000,
+    );
+    if (cfgProbe.ok && cfgProbe.stdout.trim()) {
+      for (const line of cfgProbe.stdout.split(/\r?\n/)) {
+        const m = /^\s*(?:log\.to|to|log_file)\s*=\s*["']?([^"'\s#]+)["']?/.exec(line);
+        const target = m ? m[1].trim() : '';
+        if (target && target !== 'console' && target.startsWith('/') && !fileCandidates.includes(target)) {
+          fileCandidates.push(target);
+        }
+      }
+    }
+    for (const p of ['/var/log/frps.log', '/var/log/frps/frps.log', '/var/log/frp/frps.log', '/etc/frp/frps.log']) {
+      if (!fileCandidates.includes(p)) fileCandidates.push(p);
+    }
+
+    const marker = '__FRP_LOG_FILE__:';
+    const tailCmd = `for f in ${fileCandidates.map(shellQuote).join(' ')}; do if [ -s "$f" ] && [ -r "$f" ]; then printf '${marker}%s\\n' "$f"; tail -n ${count} "$f" 2>/dev/null; break; fi; done`;
+    const tail = await this.exec(tailCmd, 12000);
+    if (tail.ok && tail.stdout.trim()) {
+      const linesOut = tail.stdout.split(/\r?\n/);
+      if (linesOut[0] && linesOut[0].startsWith(marker)) {
+        const matchedFile = linesOut[0].slice(marker.length).trim() || 'frps.log';
+        const body = linesOut.slice(1).join('\n');
+        if (body.trim()) return { ok: true, source: matchedFile, content: body };
+      } else {
+        return { ok: true, source: 'frps.log', content: tail.stdout };
+      }
+    }
+
     return { ok: false, error: '没有读取到日志，可确认 journalctl / docker logs / /var/log/frps.log' };
   }
+}
+
+/* 判断 journalctl 输出是否包含真实日志行（过滤 `-- No entries --` / `-- Logs begin ...` 等占位提示）。 */
+function hasRealJournalOutput(text) {
+  const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.some((l) => !/^--\s*(No entries|Logs begin|Journal begins|Boot\s)/i.test(l));
 }
 
 // 解析用户手动输入的端口（支持单端口、范围、逗号/空格分隔），返回 { ok, ranges:[{start,end,label}] } 或 { ok:false, error }。
@@ -2869,4 +2961,4 @@ function explainFsError(text) {
 }
 module.exports = {
   explainFsError,
-  explainServiceError, shellQuote, validNginxConfPath, ServerSession, parseServiceUnits, rankServiceUnits, parsePortInput, removeServerBlocks, ufwAllowsPort, parseCertRefs, parseMissingPaths, mergeNginxConf, nginxServerBlockSpans, maskedUnitFromUnitFiles, pickFailureLine };
+  explainServiceError, shellQuote, validNginxConfPath, ServerSession, parseServiceUnits, rankServiceUnits, parsePortInput, removeServerBlocks, ufwAllowsPort, parseCertRefs, parseMissingPaths, mergeNginxConf, nginxServerBlockSpans, maskedUnitFromUnitFiles, pickFailureLine, hasRealJournalOutput };
