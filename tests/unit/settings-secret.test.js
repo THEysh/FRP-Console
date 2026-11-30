@@ -11,6 +11,7 @@ const Module = require('node:module');
 
 let tmpUserData = '';
 let settings;
+let availFlag = true;
 
 test.before(() => {
   tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'frp-ss-verify-'));
@@ -20,7 +21,7 @@ test.before(() => {
       return {
         app: { getPath: () => tmpUserData, getAppPath: () => tmpUserData, getName: () => 'frp-console-test' },
         safeStorage: {
-          isAsyncEncryptionAvailable: async () => true,
+          isAsyncEncryptionAvailable: async () => availFlag,
           encryptStringAsync: async (plain) => Buffer.from(String(plain), 'utf8'),
           decryptStringAsync: async (buf) => ({ result: buf.toString('utf8'), shouldReEncrypt: false }),
         },
@@ -34,6 +35,16 @@ test.before(() => {
 
 test.after(() => {
   if (tmpUserData) { try { fs.rmSync(tmpUserData, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('safeStorage 瞬时不可用时不永久缓存 false，恢复后可正常加密读写', async () => {
+  availFlag = false;
+  const failSave = await settings.saveServerSecret('srv-retry', 'secret1');
+  assert.equal(failSave.ok, false);
+  availFlag = true;
+  const okSave = await settings.saveServerSecret('srv-retry', 'secret1');
+  assert.equal(okSave.ok, true);
+  assert.equal(await settings.readServerSecret('srv-retry'), 'secret1');
 });
 
 test('服务器密文库：save → has(presence) → read 往返一致', async () => {

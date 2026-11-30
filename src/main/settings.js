@@ -403,17 +403,19 @@ function writeSecretStore(store) {
 }
 
 /* safeStorage 同步 API 在 Electron 45 起废弃、46 删除，统一迁到异步 API。
- * 缓存 isAsyncEncryptionAvailable 的结果：Windows DPAPI 在 app ready 后恒定可用，无需反复探测。 */
-let encryptionAvailability = null; // null=未探测
+ * 只缓存 true：Windows DPAPI 在 app ready 后恒定可用；若偶发不可用或抛错返回 false，
+ * 绝不把 false 永久锁死，允许后续调用重试。 */
+let encryptionAvailable = false;
 
 async function isEncryptionAvailableAsync() {
-  if (encryptionAvailability !== null) return encryptionAvailability;
+  if (encryptionAvailable) return true;
   try {
-    encryptionAvailability = await safeStorage.isAsyncEncryptionAvailable();
+    const ok = await safeStorage.isAsyncEncryptionAvailable();
+    if (ok) encryptionAvailable = true;
+    return !!ok;
   } catch {
-    encryptionAvailability = false;
+    return false;
   }
-  return encryptionAvailability;
 }
 
 async function decrypt(value) {

@@ -178,14 +178,14 @@ Var /GLOBAL FrpOldInstDir
         Rename "$FrpRescueDir\frp-console-backups" "$FrpOldInstDir\frp-console-backups"
         IfErrors 0 frp_rescue_prev_data
           CreateDirectory "$FrpOldInstDir\frp-console-backups"
-          CopyFiles /SILENT /r "$FrpRescueDir\frp-console-backups\*.*" "$FrpOldInstDir\frp-console-backups"
+          CopyFiles /SILENT "$FrpRescueDir\frp-console-backups\*.*" "$FrpOldInstDir\frp-console-backups"
     frp_rescue_prev_data:
     IfFileExists "$FrpRescueDir\frp-console-data\*.*" 0 frp_rescue_wipe
       IfFileExists "$FrpOldInstDir\frp-console-data\*.*" frp_rescue_wipe
         Rename "$FrpRescueDir\frp-console-data" "$FrpOldInstDir\frp-console-data"
         IfErrors 0 frp_rescue_wipe
           CreateDirectory "$FrpOldInstDir\frp-console-data"
-          CopyFiles /SILENT /r "$FrpRescueDir\frp-console-data\*.*" "$FrpOldInstDir\frp-console-data"
+          CopyFiles /SILENT "$FrpRescueDir\frp-console-data\*.*" "$FrpOldInstDir\frp-console-data"
 
     frp_rescue_wipe:
     RMDir /r "$FrpRescueDir"
@@ -222,7 +222,7 @@ Var /GLOBAL FrpOldInstDir
       Rename "$FrpOldInstDir\frp-console-data" "$FrpRescueDir\frp-console-data"
       IfErrors 0 frp_rescue_end
         CreateDirectory "$FrpRescueDir\frp-console-data"
-        CopyFiles /SILENT /r "$FrpOldInstDir\frp-console-data\*.*" "$FrpRescueDir\frp-console-data"
+        CopyFiles /SILENT "$FrpOldInstDir\frp-console-data\*.*" "$FrpRescueDir\frp-console-data"
         IfErrors 0 frp_rescue_end
           DetailPrint "数据目录 frp-console-data 被占用且无法复制，中止升级以保护密文库"
           Abort "frp-console-data 抢救失败"
@@ -330,6 +330,9 @@ Var /GLOBAL FrpOldInstDir
   IfFileExists "$FrpRescueDir\frp-console-data" 0 frp_restore_clean
     ClearErrors
     Rename "$FrpRescueDir\frp-console-data" "$INSTDIR\frp-console-data"
+    IfErrors 0 frp_restore_clean
+      CreateDirectory "$INSTDIR\frp-console-data"
+      CopyFiles /SILENT "$FrpRescueDir\frp-console-data\*.*" "$INSTDIR\frp-console-data"
 
   frp_restore_clean:
   ; 放回去了才清抢救目录。复制失败（被占用、磁盘满）时留着，
