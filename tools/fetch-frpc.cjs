@@ -144,16 +144,21 @@ function extract(archivePath, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   if (spec.isZip) {
     if (process.platform === 'win32') {
+      const esc = (p) => String(p).replace(/'/g, "''");
+      // 优先用 .NET ZipFile（与原 CI 确定性流程一致，不依赖 Expand-Archive / tar 的环境差异）
       try {
         execFileSync('powershell.exe', [
           '-NoProfile', '-NonInteractive', '-Command',
-          `Expand-Archive -LiteralPath '${archivePath}' -DestinationPath '${destDir}' -Force`,
+          `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${esc(archivePath)}', '${esc(destDir)}')`,
         ], { stdio: 'inherit' });
         return;
       } catch (e) {
-        log(`PowerShell 解压失败（${e.message}），改用 tar`);
+        log(`.NET ZipFile 解压失败（${e.message}），改用 Expand-Archive`);
       }
-      execFileSync('tar', ['--force-local', '-xf', archivePath, '-C', destDir], { stdio: 'inherit' });
+      execFileSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `Expand-Archive -LiteralPath '${esc(archivePath)}' -DestinationPath '${esc(destDir)}' -Force`,
+      ], { stdio: 'inherit' });
       return;
     }
     execFileSync('unzip', ['-oq', archivePath, '-d', destDir], { stdio: 'inherit' });
