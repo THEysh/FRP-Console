@@ -1,7 +1,7 @@
 name: release
 
-# 打 tag（v1.2.247 这种）时自动构建全平台安装包（Windows x64 / Linux x64+arm64 / macOS arm64+x64）并挂到 Release。
-# 也可以在 Actions 页面手动触发，构建产物只作为 artifact 上传，不发 Release。
+# 打 tag（v1.2.252 这种）时自动构建全平台安装包（Windows x64 / Linux x64+arm64 / macOS arm64+x64）并挂到 Release。
+# macOS 拆为独立可降级任务（continue-on-error: true），避免 GitHub macOS 机器池排队超时卡死 Windows/Linux 发版。
 on:
   push:
     tags:
@@ -31,10 +31,6 @@ jobs:
             os: ubuntu-latest
             platform: linux
             arch: arm64
-          - name: macos
-            os: macos-latest
-            platform: darwin
-            arch: all
 
     steps:
       - uses: actions/checkout@v4
@@ -47,20 +43,16 @@ jobs:
       - name: 安装依赖
         run: npm ci --no-audit --no-fund
 
-      # 发版闸门：语法检查 + ESLint + 单元测试 + 机密检查，任何一项红掉都不继续打包。
       - name: 静态检查与单元测试
         run: npm run test
 
-      # Linux 打包 .rpm 需要 rpmbuild
       - name: 安装 Linux rpm 打包工具
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y rpm
 
-      # 为当前目标平台与架构准备对应的内置 frpc 二进制（macOS 在下方按 arm64/x64 分别准备）
       - name: 准备内置 frpc（${{ matrix.platform }}-${{ matrix.arch }}）
-        if: matrix.platform != 'darwin'
         run: node tools/fetch-frpc.cjs --platform=${{ matrix.platform }} --arch=${{ matrix.arch }} --force
 
       # ---------------- Windows x64 ----------------
@@ -127,9 +119,32 @@ jobs:
           cp dist/*.AppImage dist/*.deb dist/*.rpm dist/latest-linux*.yml dist/*.blockmap out/ || true
           ls -lh out/
 
-      # ---------------- macOS arm64 + x64（单机串行构建，减少 macOS runner 排队争抢，未签名） ----------------
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  # macOS 独立任务：使用 macos-15-intel 避开拥堵的 arm64 机器池，且 continue-on-error 防止卡死 Win/Linux 发布
+  build-macos:
+    name: build-macos
+    runs-on: macos-15-intel
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: 静态检查与单元测试
+        run: npm run test
+
       - name: 打包 macOS arm64（dmg / zip，未签名）
-        if: matrix.platform == 'darwin'
         shell: bash
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -138,7 +153,6 @@ jobs:
           npx electron-builder --mac dmg zip --arm64 --publish never
 
       - name: 打包 macOS x64（dmg / zip，未签名）
-        if: matrix.platform == 'darwin'
         shell: bash
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -147,7 +161,6 @@ jobs:
           npx electron-builder --mac dmg zip --x64 --publish never
 
       - name: 收集 macOS 产物
-        if: matrix.platform == 'darwin'
         shell: bash
         run: |
           mkdir -p out
@@ -157,14 +170,14 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: build-${{ matrix.name }}
+          name: build-macos
           path: out/*
           if-no-files-found: error
 
   publish:
     name: publish-release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, build-macos]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: 汇总全平台产物
