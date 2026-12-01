@@ -330,6 +330,24 @@ function validNginxConfPath(value) {
   return '';
 }
 
+/* 远端证书读取白名单：覆盖 nginx、宝塔、certbot(Let's Encrypt) 与 Caddy 标准证书目录，
+ * 规范化 ./ 与 ../ 后校验前缀，防止任意文件读取。 */
+function validRemoteCertPath(value) {
+  const s = String(value || '').trim();
+  if (!s || /[\r\n\0]/.test(s) || !s.startsWith('/')) return '';
+  const resolved = path.posix.normalize(s);
+  if (
+    resolved.startsWith('/etc/nginx/')
+    || resolved.startsWith('/www/server/panel/vhost/')
+    || resolved.startsWith('/etc/letsencrypt/')
+    || resolved.startsWith('/var/lib/caddy/.local/share/caddy/certificates/')
+    || resolved.startsWith('/root/.local/share/caddy/certificates/')
+  ) {
+    return resolved;
+  }
+  return '';
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -1988,20 +2006,23 @@ class ServerSession {
    * 只读、不改任何文件；个别文件读不出就跳过（openssl 缺失时只回路径）。 */
   async scanCertificates({ limit = 40, timeout = 20000 } = {}) {
     if (!this.connected) return { ok: false, error: '尚未连接服务器' };
+    // /var/lib/caddy/.local/share/caddy 默认权限 0700 caddy:caddy，非 root 免密 sudo 账号需加 sudo 前缀才能扫到
+    const sudo = await this.detectSudo().catch(() => ({ ok: false, prefix: '' }));
+    const prefix = sudo && sudo.ok ? sudo.prefix : '';
     const script = [
       'set +e',
       'for f in \\',
       "  $(grep -rhoE 'ssl_certificate[[:space:]]+[^;]+;' /etc/nginx /www/server/panel/vhost/nginx 2>/dev/null | sed -E 's/ssl_certificate[[:space:]]+//; s/;//'), \\",
       '  $(ls -1 /www/server/panel/vhost/cert/*/fullchain.pem 2>/dev/null), \\',
-      '  $(ls -1 /etc/letsencrypt/live/*/fullchain.pem 2>/dev/null), \\',
+      `  $(${prefix}ls -1 /etc/letsencrypt/live/*/fullchain.pem 2>/dev/null), \\`,
       '  $(ls -1 /etc/nginx/ssl/*/fullchain.pem 2>/dev/null), \\',
-      "  $(find /var/lib/caddy/.local/share/caddy/certificates /root/.local/share/caddy/certificates -type f -name '*.crt' 2>/dev/null); do",
-      '  [ -f "$f" ] || continue',
+      `  $(${prefix}find /var/lib/caddy/.local/share/caddy/certificates /root/.local/share/caddy/certificates -type f -name '*.crt' 2>/dev/null); do`,
+      `  ${prefix}test -f "$f" || continue`,
       '  echo "@@CERT $f"',
-      '  openssl x509 -in "$f" -noout -subject -issuer -enddate -ext subjectAltName 2>/dev/null | head -n 14',
+      `  ${prefix}openssl x509 -in "$f" -noout -subject -issuer -enddate -ext subjectAltName 2>/dev/null | head -n 14`,
       '  d=$(dirname "$f")',
       '  base="${f%.crt}"',
-      '  if [ "$base" != "$f" ] && [ -f "$base.key" ]; then echo "@@KEY $base.key"; else for k in privkey.pem key.pem; do if [ -f "$d/$k" ]; then echo "@@KEY $d/$k"; break; fi; done; fi',
+      `  if [ "$base" != "$f" ] && ${prefix}test -f "$base.key"; then echo "@@KEY $base.key"; else for k in privkey.pem key.pem; do if ${prefix}test -f "$d/$k"; then echo "@@KEY $d/$k"; break; fi; done; fi`,
       '  echo "@@END"',
       'done | head -n ' + String(Math.max(1, limit) * 20),
       `if [ -f ${shellQuote(CADDY_MANAGED_CONF)} ]; then echo "@@CADDY_MANAGED"; cat ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null; echo "@@CADDY_MANAGED_END"; fi`,
@@ -2078,6 +2099,10 @@ class ServerSession {
    * 用于「导入到本机」：宝塔/certbot 签的证书也能纳入本机统一管理。 */
   async readRemoteCert({ certPath, keyPath }) {
     if (!this.connected) return { ok: false, error: '尚未连接服务器' };
+    const safeCert = validRemoteCertPath(certPath);
+    if (!safeCert) return { ok: false, error: `拒绝读取证书白名单之外的路径：${String(certPath || '')}` };
+    const safeKey = keyPath ? validRemoteCertPath(keyPath) : '';
+    if (keyPath && !safeKey) return { ok: false, error: `拒绝读取私钥白名单之外的路径：${String(keyPath || '')}` };
     const sudo = await this.detectSudo();
     const prefix = sudo.ok ? sudo.prefix : '';
     const readOne = async (p) => {
@@ -2090,11 +2115,11 @@ class ServerSession {
         return { ok: false, error: String((e && e.message) || e) };
       }
     };
-    const cert = await readOne(certPath);
+    const cert = await readOne(safeCert);
     if (!cert.ok) return { ok: false, error: `读取证书失败：${cert.error}` };
     let key = { ok: true, text: '' };
-    if (keyPath) {
-      key = await readOne(keyPath);
+    if (safeKey) {
+      key = await readOne(safeKey);
       if (!key.ok) return { ok: false, error: `读取私钥失败：${key.error}` };
     }
     return { ok: true, certPem: cert.text, keyPem: key.text };
@@ -3415,4 +3440,4 @@ function explainFsError(text) {
 }
 module.exports = {
   explainFsError,
-  explainServiceError, shellQuote, validNginxConfPath, ServerSession, parseServiceUnits, rankServiceUnits, parsePortInput, removeServerBlocks, ufwAllowsPort, parseCertRefs, parseMissingPaths, mergeNginxConf, nginxServerBlockSpans, maskedUnitFromUnitFiles, pickFailureLine, hasRealJournalOutput, classifyGateway, renderCaddyRoutes, parseCaddyDomains, removeCaddyDomainBlock };
+  explainServiceError, shellQuote, validNginxConfPath, validRemoteCertPath, ServerSession, parseServiceUnits, rankServiceUnits, parsePortInput, removeServerBlocks, ufwAllowsPort, parseCertRefs, parseMissingPaths, mergeNginxConf, nginxServerBlockSpans, maskedUnitFromUnitFiles, pickFailureLine, hasRealJournalOutput, classifyGateway, renderCaddyRoutes, parseCaddyDomains, removeCaddyDomainBlock };

@@ -7,6 +7,7 @@ const {
   renderCaddyRoutes,
   parseCaddyDomains,
   removeCaddyDomainBlock,
+  validRemoteCertPath,
   ServerSession,
 } = require('../../src/main/ssh');
 
@@ -76,4 +77,17 @@ test('parseCertificates：识别 Caddy 证书路径并标记 source=caddy', () =
   assert.equal(list[0].domain, 'app.example.com');
   assert.equal(list[0].issuer, "Let's Encrypt");
   assert.match(list[0].keyPath, /app\.example\.com\.key$/);
+});
+
+test('validRemoteCertPath：放行 5 类标准证书目录，拦截越权路径与 ../ 穿越', () => {
+  assert.equal(validRemoteCertPath('/etc/nginx/ssl/a/fullchain.pem'), '/etc/nginx/ssl/a/fullchain.pem');
+  assert.equal(validRemoteCertPath('/www/server/panel/vhost/cert/a/fullchain.pem'), '/www/server/panel/vhost/cert/a/fullchain.pem');
+  assert.equal(validRemoteCertPath('/etc/letsencrypt/live/a/fullchain.pem'), '/etc/letsencrypt/live/a/fullchain.pem');
+  assert.equal(
+    validRemoteCertPath('/var/lib/caddy/.local/share/caddy/certificates/acme/a/a.crt'),
+    '/var/lib/caddy/.local/share/caddy/certificates/acme/a/a.crt',
+  );
+  assert.equal(validRemoteCertPath('/etc/shadow'), '');
+  assert.equal(validRemoteCertPath('/etc/nginx/../../etc/shadow'), '');
+  assert.equal(validRemoteCertPath('relative/path.pem'), '');
 });

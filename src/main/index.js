@@ -3277,12 +3277,20 @@ async function checkProxyHealth(p, ctx) {
         ? `代理里填的访问路径是 ${p.openPath}，服务上返回了 404：确认路径大小写、结尾斜杠（多数服务要 /panel/ 而不是 /panel），或问一下这个服务的真实入口`
         : '很多服务（Go 面板、Jellyfin 前置等）根路径就是 404，入口在 /panel/ 之类的子路径：编辑这条代理，在「访问路径」里填上它，链接与检查都会跟着变';
     } else if (vhostOpts.nginxProxyEnabled && recentNginx && recentNginx.port443Free === true) {
-      /* Y 模式（走 nginx 443）下，探测目标是 https://<服务器IP>/。443 根本没人监听时，
-       * 拿到的只是 ECONNREFUSED，说成「公网不可达」会让人去查安全组——查半天也查不出。
-       * 真正的原因是 nginx 上没有 443 段（常见于证书被删/还没签发）。 */
-      reason = 'nginx 没有监听 443';
-      error = `探测目标 https://${serverSession.host}/ 连不上：服务器上 443 没有任何监听，frp-console.conf 里也没有 ssl 证书段`;
-      hint = '到「HTTPS 证书」页签发或导入一张覆盖该域名的证书，然后「部署到 nginx」，它会补上 443 段与证书';
+      const gwMode = recentNginx.gatewayMode || 'host-nginx';
+      if (gwMode === 'managed-caddy') {
+        reason = 'Caddy 没有监听 443';
+        error = `探测目标 https://${serverSession.host}/ 连不上：服务器上 443 没有任何监听`;
+        hint = '请确认已点「同步当前代理域名」且域名 A 记录已解析到服务器 IP（Caddy 会在收到域名配置后监听 443 并自动申请证书）';
+      } else if (gwMode === 'external-gateway') {
+        reason = `${recentNginx.gatewayName || '外部网关'} 没有监听 443`;
+        error = `探测目标 https://${serverSession.host}/ 连不上：服务器上 443 没有任何监听`;
+        hint = `请在 ${recentNginx.gatewayName || '外部网关（如 1Panel / Caddy）'} 中为该域名开启 HTTPS（443）并反代到 frps HTTP vhost`;
+      } else {
+        reason = 'nginx 没有监听 443';
+        error = `探测目标 https://${serverSession.host}/ 连不上：服务器上 443 没有任何监听，frp-console.conf 里也没有 ssl 证书段`;
+        hint = '到「HTTPS 证书」页签发或导入一张覆盖该域名的证书，然后「部署到 nginx」，它会补上 443 段与证书';
+      }
     } else if (/ECONNRESET|EPROTO|ECONNABORTED|socket hang up|TLS|SSL/i.test(String(pub.error || ''))) {
       /* TLS 层被重置 ≠ 公网不可达：端口是通的（前面 tunnel 层已经证明），
        * 握手在中间被掐掉了。常见于云厂商对未备案域名的 443 拦截——
@@ -3317,11 +3325,15 @@ async function checkProxyHealth(p, ctx) {
           + (shown.length ? `只覆盖 ${shown.join(' / ')}` : '不覆盖这个域名')
           + (expired ? '（已过期）' : '')
           + `：${String(pub.error || '').slice(0, 200)}`;
-        hint = '这是 nginx 上的站点/证书没对上，不是备案也不是隧道：'
-          + '到「HTTPS 证书」页给这个域名签发或导入一张覆盖它的证书，再点「部署到 nginx」——'
-          + '它会在 443 上补一个属于这个域名的 server 块（同一台机器上别的域名不会被顶掉）。'
-          + (shown.length ? `
-现在 443 上返回的是 ${shown.join(' / ')} 的证书，说明请求落到了默认站点。` : '');
+        const gwMode = (recentNginx && recentNginx.gatewayMode) || 'host-nginx';
+        hint = gwMode === 'managed-caddy'
+          ? '当前由 Caddy 自动托管证书：若刚添加域名，请等待几秒让 Caddy 完成 Let\'s Encrypt 签发，并确认域名 A 记录已指到服务器 IP、云安全组放行了 80/443。'
+          : gwMode === 'external-gateway'
+            ? `当前由 ${recentNginx.gatewayName || '外部网关'} 托管 443：请在面板/网关中检查该域名的反向代理站点与 HTTPS 证书是否已启用。`
+            : ('这是 nginx 上的站点/证书没对上，不是备案也不是隧道：'
+              + '到「HTTPS 证书」页给这个域名签发或导入一张覆盖它的证书，再点「部署到 nginx」——'
+              + '它会在 443 上补一个属于这个域名的 server 块（同一台机器上别的域名不会被顶掉）。'
+              + (shown.length ? `\n现在 443 上返回的是 ${shown.join(' / ')} 的证书，说明请求落到了默认站点。` : ''));
       } else {
         reason = '公网 TLS 握手被中断';
         error = `${target.kind === 'http' ? target.url : `https://${target.host}/`} 握手阶段收到 ${pub.error}（端口是通的，连接是被中途重置的）`;
@@ -5766,6 +5778,8 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       }
       const inst = await serverSession.installCaddy();
       if (!inst.ok) return fail(inst.error || '安装 Caddy 失败');
+      // 顺手放行服务器防火墙 80/443（best-effort），避免 HTTP-01 自动申请证书被 ufw/firewalld 拦截
+      await serverSession.openFirewallPortsManual('80,443', 'tcp').catch(() => null);
       const vhost = await ensureVhostPort('http').catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
       const frpsHttpPort = (vhost.ok && Number(vhost.port)) || 8080;
       const routes = collectCaddyRoutesForSession(frpsHttpPort);
