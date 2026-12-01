@@ -2456,45 +2456,87 @@ function nginxCardMarkup() {
     : '';
   const upstreamAddr = `http://127.0.0.1:${frpsHttpPort || 8080}`;
   const caddyDomains = Array.isArray(n.caddyDomains) ? n.caddyDomains : [];
-  const caddyNote = gatewayMode === 'managed-caddy'
-    ? `<div class="note" style="margin:0 16px 12px">${icon('check')}<div><strong>Caddy 自动 HTTPS 托管中</strong><br>${caddyDomains.length ? `${esc(caddyDomains.join('、'))} → Caddy 80/443 → frps（<code>${esc(upstreamAddr)}</code>）` : `尚未同步任何域名代理。在「代理映射」新增带域名的代理后，点击「同步当前代理域名」即可自动申请证书。`}<br><span class="field-hint">可在「HTTPS 证书」页随时查看 Caddy 签出的证书到期时间或移除托管域名。</span></div></div>`
-    : '';
-  const externalGuideNote = gatewayMode === 'external-gateway'
-    ? `<div class="note ${externalEnabled ? '' : 'warn'}" style="margin:0 16px 12px">${icon(externalEnabled ? 'check' : 'globe')}<div><strong>${esc(gatewayName)} 共存配置指引（零冲突）</strong><br>1. 点击右上角「${externalEnabled ? '已启用共存' : '启用外部网关共存'}」会自动开启 frps HTTP vhost（当前端口：<code>${esc(String(frpsHttpPort || '待开启，默认 8080'))}</code>）。<br>2. 在 ${esc(gatewayName)} 中新增反向代理站点并开启 HTTPS，代理目标填 <code>${esc(upstreamAddr)}</code>（确保透传 <code>Host</code> 头）。${n.dockerNetworkHint ? `<br><span class="field-hint">${esc(n.dockerNetworkHint.replace('<端口>', String(frpsHttpPort || 8080)))}</span>` : ''}<br><div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" type="button" data-act="copy" data-val="${esc(upstreamAddr)}">${icon('copy')}<span>复制上游地址 ${esc(upstreamAddr)}</span></button><button class="btn sm" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>管理 / 签发证书</span></button></div></div></div>`
-    : '';
+  let bodyContent = '';
 
-  const primaryActionBtn = gatewayMode === 'managed-caddy'
-    ? `<button class="btn" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>查看证书</span></button><button class="btn primary" type="button" data-act="server.caddy.sync" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('reload')}<span>${S.server.nginxBusy ? '同步中…' : '同步当前代理域名'}</span></button>`
-    : (gatewayMode === 'clean'
-      ? `<button class="btn" type="button" data-act="server.nginx.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${icon('globe')}<span>${setupLabel}</span></button><button class="btn primary" type="button" data-act="server.caddy.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('shield')}<span>${S.server.nginxBusy ? '安装中…' : '一键安装 Caddy（自动 HTTPS）'}</span></button>`
-      : (gatewayMode === 'external-gateway'
-        ? `<button class="btn ${externalEnabled ? '' : 'primary'}" type="button" data-act="server.nginx.external" data-enabled="${externalEnabled ? '0' : '1'}" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon(externalEnabled ? 'check' : 'globe')}<span>${S.server.nginxBusy ? '处理中…' : (externalEnabled ? '关闭外部网关标记' : '启用外部网关共存')}</span></button>`
-        : (showNginxSetup
-          ? `<button class="btn primary" type="button" data-act="server.nginx.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('globe')}<span>${S.server.nginxBusy ? '配置中…' : setupLabel}</span></button>`
-          : '')));
+  if (gatewayMode === 'clean') {
+    bodyContent = `
+      <div class="gw-body">
+        <div class="gw-options">
+          <div class="gw-opt recommended">
+            <div class="gw-opt-head">
+              <strong>Caddy 自动 HTTPS</strong>
+              <span class="badge green">推荐 · 免 Token</span>
+            </div>
+            <p>任意域名商只需把 A 记录指到服务器 IP，自动向 Let's Encrypt 签发并 24h 自动续期，无需配置 Cloudflare Token。</p>
+            <div class="gw-opt-actions">
+              <button class="btn primary" type="button" data-act="server.caddy.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('shield')}<span>${S.server.nginxBusy ? '安装中…' : '一键安装 Caddy'}</span></button>
+            </div>
+          </div>
+          <div class="gw-opt">
+            <div class="gw-opt-head">
+              <strong>nginx + DNS-01</strong>
+              <span class="badge">支持通配符</span>
+            </div>
+            <p>适合需要通配符证书（<code>*.域名</code>）或在「HTTPS 证书」页集中管理证书的场景；安装后自动写好反代规则。</p>
+            <div class="gw-opt-actions">
+              <button class="btn" type="button" data-act="server.nginx.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${icon('globe')}<span>安装 nginx 并配置</span></button>
+              <button class="btn ghost" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>去签发证书</span></button>
+            </div>
+          </div>
+        </div>
+        <div class="field-hint">提示：若服务器在国内未备案（80/443 被拦截），无需安装网关，直接在「代理映射」选 HTTPS + <code>https2http</code> 走独立端口即可。</div>
+      </div>`;
+  } else if (gatewayMode === 'managed-caddy') {
+    bodyContent = `
+      <div class="gw-body">
+        <div class="note">${icon('check')}<div><strong>Caddy 自动 HTTPS 托管中</strong><br>${caddyDomains.length ? `${esc(caddyDomains.join('、'))} → Caddy 80/443 → frps（<code>${esc(upstreamAddr)}</code>）` : '尚未同步任何域名代理。在「代理映射」新增带域名的代理后，点下方「同步当前代理域名」即可自动申请证书。'}<br><span class="field-hint">可在「HTTPS 证书」页查看 Caddy 签出的证书到期时间或安全移除托管域名。</span></div></div>
+        <div class="gw-actions-bar">
+          <button class="btn primary" type="button" data-act="server.caddy.sync" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('reload')}<span>${S.server.nginxBusy ? '同步中…' : '同步当前代理域名'}</span></button>
+          <button class="btn" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>查看证书状态</span></button>
+        </div>
+      </div>`;
+  } else if (gatewayMode === 'external-gateway') {
+    bodyContent = `
+      <div class="gw-body">
+        <div class="note ${externalEnabled ? '' : 'warn'}">${icon(externalEnabled ? 'check' : 'globe')}<div><strong>${esc(gatewayName)} 共存配置指引（零冲突）</strong><br>1. 点击下方「${externalEnabled ? '关闭外部网关标记' : '启用外部网关共存'}」会自动开启 frps HTTP vhost（当前端口：<code>${esc(String(frpsHttpPort || '待开启，默认 8080'))}</code>）。<br>2. 在 ${esc(gatewayName)} 中新增反向代理站点并开启 HTTPS，代理目标填 <code>${esc(upstreamAddr)}</code>（确保透传 <code>Host</code> 头）。${n.dockerNetworkHint ? `<br><span class="field-hint">${esc(n.dockerNetworkHint.replace('<端口>', String(frpsHttpPort || 8080)))}</span>` : ''}</div></div>
+        <div class="gw-actions-bar">
+          <button class="btn ${externalEnabled ? '' : 'primary'}" type="button" data-act="server.nginx.external" data-enabled="${externalEnabled ? '0' : '1'}" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon(externalEnabled ? 'check' : 'globe')}<span>${S.server.nginxBusy ? '处理中…' : (externalEnabled ? '关闭外部网关标记' : '启用外部网关共存')}</span></button>
+          <button class="btn" type="button" data-act="copy" data-val="${esc(upstreamAddr)}">${icon('copy')}<span>复制上游地址 ${esc(upstreamAddr)}</span></button>
+          <button class="btn ghost" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>管理 / 签发证书</span></button>
+        </div>
+      </div>`;
+  } else if (gatewayMode === 'host-nginx') {
+    bodyContent = `
+      <div class="gw-body">
+        ${certMissing ? `<div class="note warn">${icon('alert')}<div><strong>还没有可用证书</strong><br>反代需要一张证书来终止 HTTPS。请先到「HTTPS 证书」页签发一张，再回来点「一键配置反代」。</div></div>` : ''}
+        ${configuredNote}
+        ${ready ? `<div class="note">${icon('check')}<div><strong>反代已就绪</strong><br>${esc(namesText || '你的域名')} → nginx 80/443${frpsHttpPort ? ` → frps HTTP vhost（${esc(String(frpsHttpPort))}）` : ' → frps HTTP vhost'}。现在用 <code>https://你的域名</code> 就能访问，不带端口。</div></div>` : ''}
+        <div class="gw-actions-bar">
+          <button class="btn primary" type="button" data-act="server.nginx.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('globe')}<span>${S.server.nginxBusy ? '配置中…' : setupLabel}</span></button>
+          ${!hasTls ? `<button class="btn" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>去签发证书</span></button>` : ''}
+        </div>
+      </div>
+      ${nginxHealthMarkup()}`;
+  } else {
+    bodyContent = `
+      <div class="gw-body">
+        <div class="note warn">${icon('alert')}<div><strong>80/443 当前被其它进程占用</strong><br>为保护服务器现有服务，不会自动终止占用进程。请手动确认释放，或改用 frp 原生 <code>https2http</code>（独立端口，不碰 80/443）。</div></div>
+      </div>`;
+  }
 
   return `
     <section class="card">
       <div class="card-head">
         <div class="ch-icon">${icon('globe')}</div>
-        <div class="grow"><h3>HTTPS 域名反代（80/443 入口）</h3><p>${esc(detail)}</p></div>
+        <div class="grow">
+          <h3>HTTPS 域名反代（80/443 入口） ${statusBadge}</h3>
+          <p>${esc(detail)}</p>
+        </div>
         <div class="page-actions">
-          ${statusBadge}
           <button class="btn" type="button" data-act="server.nginx.refresh">${icon('reload')}<span>重新检测</span></button>
-          ${gatewayMode === 'host-nginx' && !hasTls ? `<button class="btn" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>去签发证书</span></button>` : ''}
-          ${primaryActionBtn}
         </div>
       </div>
-      ${certMissing && gatewayMode === 'host-nginx'
-        ? `<div class="note warn" style="margin:0 16px 12px">${icon('alert')}<div><strong>还没有可用证书</strong><br>反代需要一张证书来终止 HTTPS。请先到「HTTPS 证书」页签发一张，再回来点「一键配置反代」。</div></div>`
-        : ''}
-      ${caddyNote}
-      ${externalGuideNote}
-      ${configuredNote}
-      ${ready
-        ? `<div class="note" style="margin:0 16px 12px">${icon('check')}<div><strong>反代已就绪</strong><br>${esc(namesText || '你的域名')} → nginx 80/443${frpsHttpPort ? ` → frps HTTP vhost（${esc(String(frpsHttpPort))}）` : ' → frps HTTP vhost'}。现在用 <code>https://你的域名</code> 就能访问，不带端口。</div></div>`
-        : ''}
-      ${gatewayMode === 'host-nginx' ? nginxHealthMarkup() : ''}
+      ${bodyContent}
     </section>`;
 }
 

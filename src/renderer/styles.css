@@ -1871,3 +1871,72 @@ label .icon-btn svg { width: 13px; height: 13px; }
 @media (min-width: 1181px) {
   .server-chips { display: none; }
 }
+
+/* ---------------- 卡片头防挤压与 HTTPS 网关双栏布局（v1.2.255） ---------------- */
+.card-head {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 16px 20px 14px;
+}
+.card-head > .ch-icon {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(90, 209, 255, 0.08);
+  border: 1px solid rgba(90, 209, 255, 0.16);
+  color: var(--accent);
+  margin-top: 1px;
+}
+.card-head > .ch-icon svg { width: 17px; height: 17px; }
+.card-head > .grow { flex: 1 1 260px; min-width: 220px; }
+.card-head > .grow h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.35;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.card-head > .grow p {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+.card-head > .page-actions { flex-shrink: 0; align-self: center; }
+
+.gw-body { padding: 0 20px 18px; display: flex; flex-direction: column; gap: 12px; }
+.gw-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+.gw-opt {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 15px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(8, 12, 18, 0.36);
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+.gw-opt.recommended {
+  border-color: rgba(90, 209, 255, 0.32);
+  background: linear-gradient(180deg, rgba(90, 209, 255, 0.07), rgba(139, 125, 255, 0.04));
+}
+.gw-opt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.gw-opt-head strong { font-size: 13.5px; font-weight: 650; color: var(--text-1); }
+.gw-opt p { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--text-2); flex: 1; }
+.gw-opt-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 2px; }
+.gw-actions-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.cert-row { flex-wrap: wrap; gap: 12px 14px; }
+.cert-main { flex: 1 1 300px; }
