@@ -2399,7 +2399,14 @@ function nginxCardMarkup() {
   let setupLabel = '';
   let showNginxSetup = false;
 
-  if (gatewayMode === 'external-gateway') {
+  if (gatewayMode === 'managed-caddy') {
+    const caddyDomains = Array.isArray(n.caddyDomains) ? n.caddyDomains : [];
+    const verText = n.caddyVersion ? `Caddy ${n.caddyVersion}` : 'Caddy';
+    statusBadge = `<span class="badge green"><span class="bdot"></span>${esc(verText)} · 自动 HTTPS 就绪</span>`;
+    detail = caddyDomains.length
+      ? `已自动托管 ${caddyDomains.length} 个域名，服务器 24h 自动签发与续期证书，无需配置 Cloudflare Token。`
+      : 'Caddy 自动 HTTPS 已就绪。在「代理映射」添加带域名的代理后，点右侧「同步当前代理域名」即可自动出证。';
+  } else if (gatewayMode === 'external-gateway') {
     statusBadge = externalEnabled
       ? `<span class="badge green"><span class="bdot"></span>${esc(gatewayName)} · 共存已启用</span>`
       : `<span class="badge amber"><span class="bdot"></span>检测到 ${esc(gatewayName)}</span>`;
@@ -2429,9 +2436,9 @@ function nginxCardMarkup() {
     }
   } else {
     showNginxSetup = true;
-    statusBadge = '<span class="badge amber"><span class="bdot"></span>80/443 空闲 · 未装 nginx</span>';
-    detail = '服务器 80/443 空闲，可一键安装宿主机 nginx 并配置反代；若为国内未备案机器或不想占用 80/443，可直接使用 frp 原生 https2http 独立端口。';
-    setupLabel = '安装 nginx 并配置';
+    statusBadge = '<span class="badge amber"><span class="bdot"></span>80/443 空闲 · 未配置网关</span>';
+    detail = '服务器 80/443 空闲。推荐安装 Caddy（任意域名商、免 Cloudflare Token、自动签发续期）；如需通配符证书 (*.域名) 可选 nginx + DNS-01。';
+    setupLabel = '安装 nginx（DNS-01）';
   }
 
   if (healthIssue && gatewayMode === 'host-nginx') {
@@ -2448,15 +2455,23 @@ function nginxCardMarkup() {
     ? `<div class="note" style="margin:0 16px 12px">${icon('globe')}<div><strong>nginx 已配置的域名</strong><br>${esc(namesText)}${certsText ? `<br><span class="field-hint mono">${esc(certsText)}</span>` : ''}<br>你的域名不在这个列表里时，https 访问会落到默认站点（证书不匹配、浏览器会告警）。</div></div>`
     : '';
   const upstreamAddr = `http://127.0.0.1:${frpsHttpPort || 8080}`;
+  const caddyDomains = Array.isArray(n.caddyDomains) ? n.caddyDomains : [];
+  const caddyNote = gatewayMode === 'managed-caddy'
+    ? `<div class="note" style="margin:0 16px 12px">${icon('check')}<div><strong>Caddy 自动 HTTPS 托管中</strong><br>${caddyDomains.length ? `${esc(caddyDomains.join('、'))} → Caddy 80/443 → frps（<code>${esc(upstreamAddr)}</code>）` : `尚未同步任何域名代理。在「代理映射」新增带域名的代理后，点击「同步当前代理域名」即可自动申请证书。`}<br><span class="field-hint">可在「HTTPS 证书」页随时查看 Caddy 签出的证书到期时间或移除托管域名。</span></div></div>`
+    : '';
   const externalGuideNote = gatewayMode === 'external-gateway'
     ? `<div class="note ${externalEnabled ? '' : 'warn'}" style="margin:0 16px 12px">${icon(externalEnabled ? 'check' : 'globe')}<div><strong>${esc(gatewayName)} 共存配置指引（零冲突）</strong><br>1. 点击右上角「${externalEnabled ? '已启用共存' : '启用外部网关共存'}」会自动开启 frps HTTP vhost（当前端口：<code>${esc(String(frpsHttpPort || '待开启，默认 8080'))}</code>）。<br>2. 在 ${esc(gatewayName)} 中新增反向代理站点并开启 HTTPS，代理目标填 <code>${esc(upstreamAddr)}</code>（确保透传 <code>Host</code> 头）。${n.dockerNetworkHint ? `<br><span class="field-hint">${esc(n.dockerNetworkHint.replace('<端口>', String(frpsHttpPort || 8080)))}</span>` : ''}<br><div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" type="button" data-act="copy" data-val="${esc(upstreamAddr)}">${icon('copy')}<span>复制上游地址 ${esc(upstreamAddr)}</span></button><button class="btn sm" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>管理 / 签发证书</span></button></div></div></div>`
     : '';
 
-  const primaryActionBtn = gatewayMode === 'external-gateway'
-    ? `<button class="btn ${externalEnabled ? '' : 'primary'}" type="button" data-act="server.nginx.external" data-enabled="${externalEnabled ? '0' : '1'}" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon(externalEnabled ? 'check' : 'globe')}<span>${S.server.nginxBusy ? '处理中…' : (externalEnabled ? '关闭外部网关标记' : '启用外部网关共存')}</span></button>`
-    : (showNginxSetup
-      ? `<button class="btn primary" type="button" data-act="server.nginx.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('globe')}<span>${S.server.nginxBusy ? '配置中…' : setupLabel}</span></button>`
-      : '');
+  const primaryActionBtn = gatewayMode === 'managed-caddy'
+    ? `<button class="btn" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>查看证书</span></button><button class="btn primary" type="button" data-act="server.caddy.sync" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('reload')}<span>${S.server.nginxBusy ? '同步中…' : '同步当前代理域名'}</span></button>`
+    : (gatewayMode === 'clean'
+      ? `<button class="btn" type="button" data-act="server.nginx.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${icon('globe')}<span>${setupLabel}</span></button><button class="btn primary" type="button" data-act="server.caddy.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('shield')}<span>${S.server.nginxBusy ? '安装中…' : '一键安装 Caddy（自动 HTTPS）'}</span></button>`
+      : (gatewayMode === 'external-gateway'
+        ? `<button class="btn ${externalEnabled ? '' : 'primary'}" type="button" data-act="server.nginx.external" data-enabled="${externalEnabled ? '0' : '1'}" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon(externalEnabled ? 'check' : 'globe')}<span>${S.server.nginxBusy ? '处理中…' : (externalEnabled ? '关闭外部网关标记' : '启用外部网关共存')}</span></button>`
+        : (showNginxSetup
+          ? `<button class="btn primary" type="button" data-act="server.nginx.setup" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('globe')}<span>${S.server.nginxBusy ? '配置中…' : setupLabel}</span></button>`
+          : '')));
 
   return `
     <section class="card">
@@ -2466,13 +2481,14 @@ function nginxCardMarkup() {
         <div class="page-actions">
           ${statusBadge}
           <button class="btn" type="button" data-act="server.nginx.refresh">${icon('reload')}<span>重新检测</span></button>
-          ${(gatewayMode === 'host-nginx' || gatewayMode === 'clean') && !hasTls ? `<button class="btn" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>去签发证书</span></button>` : ''}
+          ${gatewayMode === 'host-nginx' && !hasTls ? `<button class="btn" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>去签发证书</span></button>` : ''}
           ${primaryActionBtn}
         </div>
       </div>
-      ${certMissing && showNginxSetup
+      ${certMissing && gatewayMode === 'host-nginx'
         ? `<div class="note warn" style="margin:0 16px 12px">${icon('alert')}<div><strong>还没有可用证书</strong><br>反代需要一张证书来终止 HTTPS。请先到「HTTPS 证书」页签发一张，再回来点「一键配置反代」。</div></div>`
         : ''}
+      ${caddyNote}
       ${externalGuideNote}
       ${configuredNote}
       ${ready
@@ -4911,7 +4927,7 @@ function certRow(c, hasToken = false) {
  * 本机 userData\certs 只是「本机签发/导入的」，各台服务器上往往还有宝塔 / certbot / nginx 签的证书。
  * 进页自动静默汇总扫描全部已配置服务器（60 秒内按 host 走主进程缓存，不要求隧道启动，也不要求先去服务器页连 SSH）。
  * 纯只读：只 grep 配置 + openssl 读文件，不改任何东西。 */
-const CERT_SOURCE_LABEL = { bt: '宝塔', le: "Let's Encrypt", nginx: 'nginx' };
+const CERT_SOURCE_LABEL = { bt: '宝塔', le: "Let's Encrypt", nginx: 'nginx', caddy: 'Caddy 自动托管' };
 
 async function loadServerCerts({ force = false, connectionId = '', password = '', remember = false } = {}) {
   const st = S.certs.server;
@@ -4958,10 +4974,12 @@ async function loadServerCerts({ force = false, connectionId = '', password = ''
 
 function serverCertRow(c, { hasLocal = false } = {}) {
   const tone = c.daysLeft === null || c.daysLeft === undefined ? 'amber' : certExpiryTone(c.daysLeft);
-  const src = CERT_SOURCE_LABEL[c.source] || c.source || '未知';
-  /* certbot 托管的证书不给「从服务器删除」的入口：文件删了 renewal 配置还在，
-   * 下次 certbot renew 直接报错，站点也没证书了。 */
+  const isCaddy = c.source === 'caddy';
+  const caddyManaged = isCaddy && !!c.caddyManaged;
+  const src = isCaddy ? (caddyManaged ? 'Caddy 自动托管' : 'Caddy（外部自建）') : (CERT_SOURCE_LABEL[c.source] || c.source || '未知');
+  /* certbot 托管的证书与外部自建 Caddy 证书不给直接删除入口，避免破坏续期配置。 */
   const certbotManaged = c.source === 'le';
+  const externalCaddy = isCaddy && !caddyManaged;
   const names = (Array.isArray(c.altNames) && c.altNames.length ? c.altNames : [c.domain]).filter(Boolean);
   const namesText = names.slice(0, 4).join('、') + (names.length > 4 ? ` 等 ${names.length} 个` : '');
   const daysText = c.daysLeft === null || c.daysLeft === undefined ? '到期未知' : `剩余 ${c.daysLeft} 天`;
@@ -4973,7 +4991,7 @@ function serverCertRow(c, { hasLocal = false } = {}) {
         <div class="cert-title">
           <strong>${esc(c.domain || c.certPath)}</strong>
           <span class="badge" title="所在服务器：${esc(c.serverHost || srvTag)}">${icon('server')} ${esc(srvTag)}</span>
-          <span class="badge">${esc(src)}</span>
+          <span class="badge ${isCaddy ? 'green' : ''}">${esc(src)}</span>
           ${hasLocal
             ? '<span class="badge green" title="本机证书库已有同域名证书">本机已有</span>'
             : '<span class="badge amber" title="这张证书仅在服务器上，本机库里还没有">仅服务器</span>'}
@@ -4983,6 +5001,7 @@ function serverCertRow(c, { hasLocal = false } = {}) {
           覆盖 ${esc(namesText)}
           · <span class="tag ${tone}">${esc(daysText)}</span>
           ${c.issuer ? ` · 签发者 ${esc(c.issuer)}` : ''}
+          ${isCaddy ? ' · 服务器 24h 自动续期' : ''}
         </div>
         <div class="cert-paths mono">
           <div>证书 <code>${esc(c.certPath)}</code> <button class="icon-btn" type="button" data-act="copy" data-text="${esc(c.certPath)}" title="复制路径">${icon('copy')}</button></div>
@@ -4991,10 +5010,14 @@ function serverCertRow(c, { hasLocal = false } = {}) {
       </div>
       <div class="cert-actions">
         <button class="btn small" type="button" data-act="cert.import" data-conn="${esc(connId)}" data-domain="${esc(c.domain || '')}" data-cert-path="${esc(c.certPath)}" data-key-path="${esc(c.keyPath || '')}" title="把这张证书复制进本机库，之后可以统一查看/续期/部署" ${c.keyPath ? '' : 'disabled'}>${icon('down')}<span>导入到本机</span></button>
-        <button class="btn small" type="button" data-act="cert.reissue" data-domain="${esc(c.domain || '')}" title="用本机的 ACME 渠道重新签一张同域名证书（需要已配置 DNS Token）">${icon('reload')}<span>用 ACME 重签</span></button>
+        ${isCaddy
+          ? ''
+          : `<button class="btn small" type="button" data-act="cert.reissue" data-domain="${esc(c.domain || '')}" title="用本机的 ACME 渠道重新签一张同域名证书（需要已配置 DNS Token）">${icon('reload')}<span>用 ACME 重签</span></button>`}
         ${certbotManaged
           ? `<button class="btn small danger-text" type="button" disabled title="这张证书由 certbot 托管，直接删文件会让续期配置变成死链；请在服务器执行 certbot delete --cert-name ${esc(c.domain || '')}">${icon('trash')}<span>删除</span></button>`
-          : `<button class="btn small danger-text" type="button" data-act="cert.server.remove" data-conn="${esc(connId)}" data-domain="${esc(c.domain || '')}" data-cert-path="${esc(c.certPath)}" data-key-path="${esc(c.keyPath || '')}" title="从服务器删除证书文件（删前先检查有没有站点在引用，删完自动重载 nginx）">${icon('trash')}<span>删除</span></button>`}
+          : externalCaddy
+            ? `<button class="btn small danger-text" type="button" disabled title="这张证书由外部自建 Caddy 托管，为防误删请先在你的 Caddyfile 中移除该域名">${icon('trash')}<span>删除</span></button>`
+            : `<button class="btn small danger-text" type="button" data-act="cert.server.remove" data-conn="${esc(connId)}" data-domain="${esc(c.domain || '')}" data-cert-path="${esc(c.certPath)}" data-key-path="${esc(c.keyPath || '')}" data-caddy-managed="${caddyManaged ? '1' : '0'}" title="${caddyManaged ? '从 frp-console.caddy 移除该域名托管、重载 Caddy 并清理缓存证书' : '从服务器删除证书文件（删前先检查有没有站点在引用，删完自动重载 nginx）'}">${icon('trash')}<span>${caddyManaged ? '移除托管并删除' : '删除'}</span></button>`}
       </div>
     </div>`;
 }
@@ -5682,12 +5705,25 @@ function renderCerts(force = false) {
   const w = S.certs.wizard || {};
   const coveredDomains = Array.from(new Set((certs || []).flatMap((c) => c.domains || []).map((d) => String(d).trim()).filter(Boolean)));
   const coveredText = coveredDomains.join('、');
-  // 自动折叠：没手动点过「展开/收起」时，token 与证书都齐了就默认收起向导
-  const expanded = w.expanded === undefined ? !(hasToken && certs.length) : w.expanded;
+  const srvSt = S.certs.server || {};
+  const caddyCertCount = (srvSt.certs || []).filter((c) => c && c.source === 'caddy').length;
+  const activeCaddy = !!(S.server && S.server.nginx && S.server.nginx.gatewayMode === 'managed-caddy');
+  const hasCaddyActive = activeCaddy || caddyCertCount > 0;
+  // 自动折叠：没手动点过「展开/收起」时，已配好 Cloudflare 或已启用 Caddy 自动 HTTPS 就默认收起向导
+  const expanded = w.expanded === undefined ? !(hasCaddyActive || (hasToken && certs.length)) : w.expanded;
   // 证书汇总扫描全部已配置服务器（无需先启隧道，也无需先在服务器页连接 SSH）。
   const configuredSrvs = configuredServerConns();
-  const srvSt = S.certs.server || {};
   const scannedOkCount = (srvSt.servers || []).filter((s) => s.ok).length;
+  const caddyBanner = hasCaddyActive ? `
+      <section class="card section">
+        <div class="note">
+          ${icon('check')}
+          <div>
+            <strong>Caddy 自动 HTTPS 运行中${caddyCertCount ? `（已扫到 ${caddyCertCount} 张 Caddy 证书）` : ''}</strong>
+            <div>普通域名已由服务器上的 Caddy 24h 自动签发与续期，无需配置 Cloudflare Token。下方列表实时展示 Caddy 持有的证书与到期时间；仅在需要<strong>通配符证书（*.域名）</strong>或给<strong>国内未备案服务器</strong>签发独立端口证书时，才需展开下方 DNS-01 向导。</div>
+          </div>
+        </div>
+      </section>` : '';
   const serverCtx = !configuredSrvs.length
     ? '<span class="badge amber">未配置服务器</span>'
     : srvSt.loading
@@ -5724,6 +5760,7 @@ function renderCerts(force = false) {
       </div>
 
       ${renewBanner}
+      ${caddyBanner}
 
       <section class="card section">
         <div class="section-head">
@@ -6516,6 +6553,52 @@ async function handleAction(act, dataset, btn) {
         }
         break;
       }
+      case 'server.caddy.setup': {
+        if (S.server.nginxBusy) break;
+        S.server.nginxBusy = true;
+        renderServer(true);
+        try {
+          const res = await FRP.serverCaddySetup();
+          if (!res || !res.ok) { toastResult(res); break; }
+          const doms = (res.data && res.data.domains) || [];
+          const warns = (res.data && res.data.dnsWarnings) || [];
+          toast(
+            warns.length ? 'warn' : 'success',
+            'Caddy 自动 HTTPS 已就绪',
+            warns.length
+              ? `已配置 ${doms.length} 个域名，注意 DNS 解析：${warns[0]}`
+              : (doms.length ? `已自动托管：${doms.join('、')} → 127.0.0.1:${res.data.frpsHttpPort || 8080}` : 'Caddy 已就绪，添加域名代理后点「同步当前代理域名」即可自动出证'),
+          );
+          await loadServerNginx(true);
+        } finally {
+          S.server.nginxBusy = false;
+          renderServer(true);
+        }
+        break;
+      }
+      case 'server.caddy.sync': {
+        if (S.server.nginxBusy) break;
+        S.server.nginxBusy = true;
+        renderServer(true);
+        try {
+          const res = await FRP.serverCaddySync();
+          if (!res || !res.ok) { toastResult(res); break; }
+          const doms = (res.data && res.data.domains) || [];
+          const warns = (res.data && res.data.dnsWarnings) || [];
+          toast(
+            warns.length ? 'warn' : 'success',
+            '已同步代理域名到 Caddy',
+            warns.length
+              ? `已同步 ${doms.length} 个域名，注意 DNS 解析：${warns[0]}`
+              : (doms.length ? `当前托管：${doms.join('、')}` : '当前服务器暂无非通配符域名代理'),
+          );
+          await loadServerNginx(true);
+        } finally {
+          S.server.nginxBusy = false;
+          renderServer(true);
+        }
+        break;
+      }
       case 'server.nginx.external': {
         if (S.server.nginxBusy) break;
         const enabled = btn.dataset.enabled === '1';
@@ -7277,13 +7360,16 @@ async function handleAction(act, dataset, btn) {
         const domain = dataset.domain || '';
         const certPath = dataset.certPath || '';
         const keyPath = dataset.keyPath || '';
+        const isCaddyManaged = dataset.caddyManaged === '1';
         if (!certPath) { toast('warn', '缺少证书路径', '重新扫描服务器后再试'); break; }
         const files = [certPath, keyPath].filter(Boolean);
         const okDel = await confirmDialog({
-          title: `从服务器删除 ${domain || certPath}？`,
+          title: isCaddyManaged ? `移除 Caddy 托管并删除 ${domain || certPath}？` : `从服务器删除 ${domain || certPath}？`,
           danger: true,
-          body: `将从服务器删除下面这些文件（删除前会自动检查有没有站点还在引用）：\n\n${files.map((f) => `· ${esc(f)}`).join('\n')}\n\n文件会先移进服务器 /tmp 下的回收目录，nginx 校验通过后重载；如果弄错了可以从那里搬回来。`,
-          confirmText: '删除',
+          body: isCaddyManaged
+            ? `将执行以下安全清理步骤：\n\n1. 从 /etc/caddy/conf.d/frp-console.caddy 移除 ${esc(domain || '该域名')} 并重载 Caddy（避免删除后自动重签）；\n2. 清理服务器上的 Caddy 缓存证书文件：\n${files.map((f) => `· ${esc(f)}`).join('\n')}`
+            : `将从服务器删除下面这些文件（删除前会自动检查有没有站点还在引用）：\n\n${files.map((f) => `· ${esc(f)}`).join('\n')}\n\n文件会先移进服务器 /tmp 下的回收目录，nginx 校验通过后重载；如果弄错了可以从那里搬回来。`,
+          confirmText: isCaddyManaged ? '移除并删除' : '删除',
         });
         if (!okDel) break;
         await withBusy(btn, async () => {

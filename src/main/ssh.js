@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const path = require('node:path');
 const { Client } = require('ssh2');
 const { parseConfig: frpsParseConfig, summary: frpsSummary } = require('./frpsconfig');
 const { stringify: tomlStringify } = require('smol-toml');
@@ -229,6 +230,87 @@ function normalizeArch(value) {
 function validConfigPath(value) {
   const raw = String(value || '').trim().replace(/^["']|["']$/g, '');
   return /^\/[^\s]+\.(toml|ini)$/i.test(raw) ? raw : '';
+}
+
+const CADDY_CONF_DIR = '/etc/caddy/conf.d';
+const CADDY_MANAGED_CONF = '/etc/caddy/conf.d/frp-console.caddy';
+const CADDY_MAIN_CONF = '/etc/caddy/Caddyfile';
+const CADDY_HEADER = '# FRP-Console managed: 自动 HTTPS 反代规则，请勿手工修改';
+
+function isValidCaddyDomain(value) {
+  const d = String(value || '').trim().toLowerCase().replace(/\.+$/, '');
+  // 标准 Caddy HTTP-01 不支持通配符，且域名只能含合法标签字符
+  if (!d || d.includes('*') || d.length > 253) return false;
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(d);
+}
+
+/* 生成 /etc/caddy/conf.d/frp-console.caddy 内容。
+ * routes = [{ domain, upstreamPort }]；自动去重、排序、过滤通配符/非法域名。 */
+function renderCaddyRoutes(routes = []) {
+  const map = new Map();
+  for (const r of Array.isArray(routes) ? routes : []) {
+    const domain = String((r && r.domain) || '').trim().toLowerCase().replace(/\.+$/, '');
+    const port = Number(r && r.upstreamPort);
+    if (!isValidCaddyDomain(domain) || !Number.isInteger(port) || port < 1 || port > 65535) continue;
+    map.set(domain, port);
+  }
+  const domains = [...map.keys()].sort();
+  if (!domains.length) return { content: `${CADDY_HEADER}\n`, domains: [] };
+  const blocks = domains.map((d) => [
+    `${d} {`,
+    `    reverse_proxy 127.0.0.1:${map.get(d)}`,
+    '}',
+  ].join('\n'));
+  return {
+    content: `${CADDY_HEADER}\n\n${blocks.join('\n\n')}\n`,
+    domains,
+  };
+}
+
+/* 从 frp-console.caddy 提取当前托管的域名列表。 */
+function parseCaddyDomains(text) {
+  const domains = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = /^([a-z0-9.-]+)\s*\{$/.exec(line);
+    if (m && isValidCaddyDomain(m[1]) && !domains.includes(m[1])) {
+      domains.push(m[1]);
+    }
+  }
+  return domains;
+}
+
+/* 从 frp-console.caddy 中摘除指定域名块，返回 { text, removed }。 */
+function removeCaddyDomainBlock(text, targetDomain) {
+  const want = String(targetDomain || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (!want) return { text: String(text || ''), removed: false };
+  const lines = String(text || '').split(/\r?\n/);
+  const out = [];
+  let skipping = false;
+  let depth = 0;
+  let removed = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!skipping) {
+      const m = /^([a-z0-9.-]+)\s*\{$/.exec(trimmed);
+      if (m && m[1].toLowerCase() === want) {
+        skipping = true;
+        depth = 1;
+        removed = true;
+        continue;
+      }
+      out.push(line);
+    } else {
+      for (const ch of trimmed) {
+        if (ch === '{') depth += 1;
+        else if (ch === '}') depth -= 1;
+      }
+      if (depth <= 0) skipping = false;
+    }
+  }
+  const cleaned = `${out.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`;
+  return { text: cleaned, removed };
 }
 
 /* nginx 配置路径白名单：只允许 /etc/nginx/ 或宝塔 vhost 目录。nginx 扫描返回的路径
@@ -1670,9 +1752,29 @@ class ServerSession {
       }
     }
     const confInfo = await this.detectNginxConfDir();
+    const caddyBin = firstLine((await this.exec('command -v caddy 2>/dev/null || true', 6000)).stdout);
+    const caddyInstalled = !!caddyBin;
+    let caddyVersion = '';
+    let caddyManaged = false;
+    let caddyDomains = [];
+    if (caddyInstalled) {
+      const cv = await this.exec(`${shellQuote(caddyBin)} version 2>/dev/null | head -n 1 || true`, 6000);
+      caddyVersion = firstLine(cv.stdout).split(/\s+/)[0].replace(/^v/i, '');
+      const cm = await this.exec(`[ -f ${shellQuote(CADDY_MANAGED_CONF)} ] && cat ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null || true`, 6000);
+      const cmText = String(cm.stdout || '');
+      if (cmText.includes('FRP-Console managed') || cmText.trim()) {
+        const existsManaged = firstLine((await this.exec(`[ -f ${shellQuote(CADDY_MANAGED_CONF)} ] && echo yes || true`, 4000)).stdout) === 'yes';
+        if (existsManaged) {
+          caddyManaged = true;
+          caddyDomains = parseCaddyDomains(cmText);
+        }
+      }
+    }
     const gateway = classifyGateway({
       installed,
       managedBy: confInfo.managedBy,
+      caddyManaged,
+      caddyInstalled,
       p80,
       p443,
       dockerContainers,
@@ -1719,6 +1821,10 @@ class ServerSession {
       gatewayKind: gateway.gatewayKind,
       gatewayIsDocker: gateway.isDocker,
       dockerNetworkHint: gateway.dockerNetworkHint,
+      caddyInstalled,
+      caddyManaged,
+      caddyVersion,
+      caddyDomains,
       confDir: confInfo.dir,
       managedBy: confInfo.managedBy,
       proxyConfigured,
@@ -1751,6 +1857,100 @@ class ServerSession {
       }
     }
     return { ok: true };
+  }
+
+  /* 安装并初始化受本控制台托管的 Caddy（仅在 80/443 空闲的干净裸机上调用）。
+   * 优先用系统包管理器（Debian 12+/Ubuntu 22+/Fedora 自带 caddy），并配置 import /etc/caddy/conf.d/*.caddy。 */
+  async installCaddy() {
+    if (!this.connected) return { ok: false, error: '尚未连接服务器' };
+    const sudo = await this.detectSudo();
+    if (!sudo.ok) return sudo;
+    const prefix = sudo.prefix;
+    const existing = firstLine((await this.exec('command -v caddy 2>/dev/null || true', 6000)).stdout);
+    if (!existing) {
+      const apt = firstLine((await this.exec('command -v apt-get 2>/dev/null || true', 6000)).stdout);
+      const dnf = firstLine((await this.exec('command -v dnf 2>/dev/null || true', 6000)).stdout);
+      const yum = firstLine((await this.exec('command -v yum 2>/dev/null || true', 6000)).stdout);
+      let installedOk = false;
+      let lastErr = '';
+      if (apt) {
+        const r = await this.exec(`${prefix}apt-get update -qq && ${prefix}DEBIAN_FRONTEND=noninteractive apt-get install -y -qq caddy 2>&1`, 180000);
+        installedOk = r.ok;
+        lastErr = (r.stderr || r.stdout || '').trim();
+      } else if (dnf) {
+        const r = await this.exec(`${prefix}dnf install -y -q caddy 2>&1`, 180000);
+        installedOk = r.ok;
+        lastErr = (r.stderr || r.stdout || '').trim();
+      } else if (yum) {
+        const r = await this.exec(`${prefix}yum install -y -q caddy 2>&1`, 180000);
+        installedOk = r.ok;
+        lastErr = (r.stderr || r.stdout || '').trim();
+      }
+      if (!installedOk) {
+        return { ok: false, error: `自动安装 Caddy 失败：${lastErr.split('\n').slice(-3).join(' ') || '系统软件源未找到 caddy 包，请手动安装 Caddy 后重试'}` };
+      }
+    }
+    await this.exec(`${prefix}mkdir -p ${shellQuote(CADDY_CONF_DIR)}`, 8000);
+    // 确保主 Caddyfile 引入 /etc/caddy/conf.d/*.caddy（若已有用户自定义配置且不含 import，只追加一行不覆盖）
+    const curMain = await this.exec(`cat ${shellQuote(CADDY_MAIN_CONF)} 2>/dev/null || true`, 8000);
+    const curText = String(curMain.stdout || '');
+    const importLine = `import ${CADDY_CONF_DIR}/*.caddy`;
+    if (!curText.includes(importLine)) {
+      const isDefaultWelcome = !curText.trim() || /Welcome to Caddy|\/usr\/share\/caddy/i.test(curText);
+      const nextMain = isDefaultWelcome
+        ? `# 由 FRP-Console 初始化：自动加载 conf.d/*.caddy\n${importLine}\n`
+        : `${curText.trimEnd()}\n\n${importLine}\n`;
+      const b64 = Buffer.from(nextMain, 'utf8').toString('base64');
+      const tmp = '/tmp/frp-console-main.Caddyfile';
+      await this.exec(`base64 -d > ${tmp}`, 10000, { stdin: `${b64}\n` });
+      await this.exec(`${prefix}install -m 644 ${tmp} ${shellQuote(CADDY_MAIN_CONF)} && rm -f ${tmp}`, 10000);
+    }
+    const touch = await this.exec(`[ -f ${shellQuote(CADDY_MANAGED_CONF)} ] || printf '%s\\n' ${shellQuote(CADDY_HEADER)} | ${prefix}tee ${shellQuote(CADDY_MANAGED_CONF)} >/dev/null`, 8000);
+    if (!touch.ok) return { ok: false, error: `初始化 ${CADDY_MANAGED_CONF} 失败` };
+    await this.exec(`${prefix}systemctl enable --now caddy 2>&1 || true`, 15000);
+    return { ok: true };
+  }
+
+  /* 写入 /etc/caddy/conf.d/frp-console.caddy：写前备份 + caddy validate + 失败自动回滚 + reload。 */
+  async writeCaddyRoutes(routes = []) {
+    if (!this.connected) return { ok: false, error: '尚未连接服务器' };
+    const sudo = await this.detectSudo();
+    if (!sudo.ok) return sudo;
+    const prefix = sudo.prefix;
+    const { content, domains } = renderCaddyRoutes(routes);
+    await this.exec(`${prefix}mkdir -p ${shellQuote(CADDY_CONF_DIR)}`, 8000);
+    const existed = firstLine((await this.exec(`[ -f ${shellQuote(CADDY_MANAGED_CONF)} ] && echo yes || true`, 6000)).stdout) === 'yes';
+    const prevBak = '/tmp/frp-console-caddy.prev';
+    if (existed) {
+      await this.exec(`${prefix}cp -p ${shellQuote(CADDY_MANAGED_CONF)} ${prevBak} 2>/dev/null || true`, 6000);
+    }
+    const b64 = Buffer.from(content, 'utf8').toString('base64');
+    const tmp = '/tmp/frp-console-caddy.conf';
+    await this.exec(`base64 -d > ${tmp}`, 15000, { stdin: `${b64}\n` });
+    const install = await this.exec(`${prefix}install -m 644 ${tmp} ${shellQuote(CADDY_MANAGED_CONF)} && rm -f ${tmp}`, 10000);
+    if (!install.ok) {
+      return { ok: false, error: `写入 Caddy 配置失败：${(install.stderr || install.stdout || '权限不足').trim()}` };
+    }
+    const val = await this.exec(`${prefix}caddy validate --config ${shellQuote(CADDY_MAIN_CONF)} 2>&1`, 15000);
+    if (!val.ok) {
+      if (existed) {
+        await this.exec(`${prefix}cp -p ${prevBak} ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null || true`, 8000);
+      } else {
+        await this.exec(`${prefix}rm -f ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null || true`, 8000);
+      }
+      await this.exec(`rm -f ${prevBak} 2>/dev/null || true`, 4000);
+      return {
+        ok: false,
+        rolledBack: true,
+        error: `Caddy 配置校验失败，已自动回滚：${(val.stderr || val.stdout || '').trim().split('\n').slice(-3).join(' ')}`,
+      };
+    }
+    await this.exec(`rm -f ${prevBak} 2>/dev/null || true`, 4000);
+    const rel = await this.exec(`${prefix}systemctl reload caddy 2>&1 || ${prefix}systemctl restart caddy 2>&1`, 15000);
+    if (!rel.ok) {
+      return { ok: false, error: `重载 Caddy 失败：${(rel.stderr || rel.stdout || '').trim()}` };
+    }
+    return { ok: true, confPath: CADDY_MANAGED_CONF, domains };
   }
 
   /* 把本机签好的证书（fullchain + 私钥）上传到服务器 /etc/nginx/ssl/<域名>/。 */
@@ -1793,21 +1993,32 @@ class ServerSession {
       "  $(grep -rhoE 'ssl_certificate[[:space:]]+[^;]+;' /etc/nginx /www/server/panel/vhost/nginx 2>/dev/null | sed -E 's/ssl_certificate[[:space:]]+//; s/;//'), \\",
       '  $(ls -1 /www/server/panel/vhost/cert/*/fullchain.pem 2>/dev/null), \\',
       '  $(ls -1 /etc/letsencrypt/live/*/fullchain.pem 2>/dev/null), \\',
-      '  $(ls -1 /etc/nginx/ssl/*/fullchain.pem 2>/dev/null); do',
+      '  $(ls -1 /etc/nginx/ssl/*/fullchain.pem 2>/dev/null), \\',
+      "  $(find /var/lib/caddy/.local/share/caddy/certificates /root/.local/share/caddy/certificates -type f -name '*.crt' 2>/dev/null); do",
       '  [ -f "$f" ] || continue',
       '  echo "@@CERT $f"',
       '  openssl x509 -in "$f" -noout -subject -issuer -enddate -ext subjectAltName 2>/dev/null | head -n 14',
       '  d=$(dirname "$f")',
-      '  for k in privkey.pem key.pem; do if [ -f "$d/$k" ]; then echo "@@KEY $d/$k"; break; fi; done',
+      '  base="${f%.crt}"',
+      '  if [ "$base" != "$f" ] && [ -f "$base.key" ]; then echo "@@KEY $base.key"; else for k in privkey.pem key.pem; do if [ -f "$d/$k" ]; then echo "@@KEY $d/$k"; break; fi; done; fi',
       '  echo "@@END"',
       'done | head -n ' + String(Math.max(1, limit) * 20),
+      `if [ -f ${shellQuote(CADDY_MANAGED_CONF)} ]; then echo "@@CADDY_MANAGED"; cat ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null; echo "@@CADDY_MANAGED_END"; fi`,
       'echo "@@DONE"',
     ].join('\n');
     const res = await this.exec(script, timeout);
     if (!res.ok && !/@@DONE/.test(res.stdout || '')) {
       return { ok: false, error: res.stderr || res.error || '扫描失败' };
     }
-    return { ok: true, certs: this.parseCertificates(res.stdout || ''), truncated: !/@@DONE/.test(res.stdout || '') };
+    const rawOut = res.stdout || '';
+    const mCaddy = /@@CADDY_MANAGED\n([\s\S]*?)@@CADDY_MANAGED_END/.exec(rawOut);
+    const managedCaddyDomains = mCaddy ? parseCaddyDomains(mCaddy[1]) : [];
+    const certs = this.parseCertificates(rawOut).map((c) => {
+      if (c.source !== 'caddy') return c;
+      const names = [c.domain, ...(c.altNames || [])].map((x) => String(x || '').toLowerCase()).filter(Boolean);
+      return { ...c, caddyManaged: names.some((n) => managedCaddyDomains.includes(n)) };
+    });
+    return { ok: true, certs, truncated: !/@@DONE/.test(rawOut) };
   }
 
   /* 解析 scanCertificates 的原始输出。抽成独立方法便于单测。 */
@@ -1842,11 +2053,13 @@ class ServerSession {
         .map((s) => s.trim().replace(/^DNS:/i, '').trim())
         .filter(Boolean);
       const lower = path.toLowerCase();
-      const source = lower.includes('/www/server/panel/')
-        ? 'bt'
-        : lower.includes('letsencrypt')
-          ? 'le'
-          : 'nginx';
+      const source = lower.includes('/.local/share/caddy/certificates/')
+        ? 'caddy'
+        : lower.includes('/www/server/panel/')
+          ? 'bt'
+          : lower.includes('letsencrypt')
+            ? 'le'
+            : 'nginx';
       out.push({
         certPath: path,
         keyPath: keyMatch ? keyMatch[1].trim() : '',
@@ -1964,6 +2177,45 @@ class ServerSession {
     if (!certInput) return { ok: false, error: '缺少证书路径' };
     if (/^\/etc\/letsencrypt\//.test(certInput)) {
       return { ok: false, error: '这张证书由 certbot 托管，请在服务器执行 certbot delete --cert-name <域名>（直接删文件会让续期配置变成死链）' };
+    }
+    /* Caddy 托管证书安全移除：
+     * 1) 仅当该域名在 /etc/caddy/conf.d/frp-console.caddy 中由本控制台托管时才允许移除；
+     * 2) 先从 frp-console.caddy 摘除域名块 → caddy validate → reload caddy，再清理缓存文件；
+     * 3) 外部自建 Caddy 证书一律拒绝直接删文件（防止删完立刻被 Caddy 重新申请或破坏用户原配置）。 */
+    if (/^\/(var\/lib\/caddy|root)\/\.local\/share\/caddy\/certificates\//.test(certInput)) {
+      const normalized = path.posix.normalize(certInput);
+      if (!/^\/(var\/lib\/caddy|root)\/\.local\/share\/caddy\/certificates\//.test(normalized)) {
+        return { ok: false, error: `拒绝删除非法路径：${certInput}` };
+      }
+      const domainGuess = path.posix.basename(normalized, '.crt').toLowerCase();
+      const cur = await this.exec(`cat ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null || true`, 8000);
+      const stripped = removeCaddyDomainBlock(String(cur.stdout || ''), domainGuess);
+      if (!stripped.removed) {
+        return {
+          ok: false,
+          error: '这张证书由外部自建 Caddy 托管（不在 frp-console.caddy 中），为防误删请先在你的 Caddyfile 中移除该域名',
+        };
+      }
+      const sudo = await this.detectSudo();
+      if (!sudo.ok) return sudo;
+      const prefix = sudo.prefix;
+      const prevBak = '/tmp/frp-console-caddy.del.prev';
+      await this.exec(`${prefix}cp -p ${shellQuote(CADDY_MANAGED_CONF)} ${prevBak} 2>/dev/null || true`, 6000);
+      const b64 = Buffer.from(stripped.text, 'utf8').toString('base64');
+      const tmp = '/tmp/frp-console-caddy.del.conf';
+      await this.exec(`base64 -d > ${tmp}`, 10000, { stdin: `${b64}\n` });
+      await this.exec(`${prefix}install -m 644 ${tmp} ${shellQuote(CADDY_MANAGED_CONF)} && rm -f ${tmp}`, 10000);
+      const val = await this.exec(`${prefix}caddy validate --config ${shellQuote(CADDY_MAIN_CONF)} 2>&1`, 15000);
+      if (!val.ok) {
+        await this.exec(`${prefix}cp -p ${prevBak} ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null || true`, 6000);
+        await this.exec(`rm -f ${prevBak} 2>/dev/null || true`, 4000);
+        return { ok: false, error: `摘除 Caddy 域名块后校验失败，已回滚：${(val.stderr || val.stdout || '').trim()}` };
+      }
+      await this.exec(`rm -f ${prevBak} 2>/dev/null || true`, 4000);
+      await this.exec(`${prefix}systemctl reload caddy 2>&1 || ${prefix}systemctl restart caddy 2>&1`, 15000);
+      const base = normalized.replace(/\.crt$/i, '');
+      await this.exec(`${prefix}rm -f ${shellQuote(normalized)} ${shellQuote(`${base}.key`)} ${shellQuote(`${base}.json`)} 2>/dev/null || true`, 8000);
+      return { ok: true, reloaded: true, note: `已从 Caddy 移除 ${domainGuess} 托管并清理缓存证书` };
     }
     /* 先规范化 ../，再套更窄的删除白名单（vhost 只允许 cert 子目录），
      * 否则 /etc/nginx/../../etc/x 能绕过检查被 mv 走。 */
@@ -2916,9 +3168,19 @@ class ServerSession {
  *   - host-nginx       : 宿主机原生 nginx 或宝塔 nginx（可安全追加 frp-console.conf 共存）
  *   - external-gateway : 1Panel OpenResty / NPM / Caddy / Traefik / Apache / Docker 网关（走外部网关共存模式，不装 nginx、不强杀）
  *   - unknown-conflict : 其它非 Web 进程占用 80/443（只提示进程名与 PID，不提供一键强杀） */
-function classifyGateway({ installed = false, managedBy = '', p80 = [], p443 = [], dockerContainers = [] } = {}) {
+function classifyGateway({ installed = false, managedBy = '', caddyManaged = false, p80 = [], p443 = [], dockerContainers = [] } = {}) {
   const allListeners = [...(p80 || []), ...(p443 || [])];
   const nonNginx = allListeners.filter((l) => l && l.process && !/^nginx$/i.test(l.process));
+  // 若本控制台已托管 Caddy 且 80/443 由 caddy 占用（或空闲），优先识别为 managed-caddy
+  if (caddyManaged && (nonNginx.length === 0 || nonNginx.every((l) => /^caddy$/i.test(l.process)))) {
+    return {
+      mode: 'managed-caddy',
+      gatewayName: 'Caddy（自动 HTTPS）',
+      gatewayKind: 'caddy',
+      isDocker: false,
+      dockerNetworkHint: '',
+    };
+  }
   if (nonNginx.length > 0) {
     const procs = Array.from(new Set(nonNginx.map((l) => String(l.process || '').trim()).filter(Boolean)));
     const procBlob = procs.join(' ').toLowerCase();
@@ -3132,4 +3394,4 @@ function explainFsError(text) {
 }
 module.exports = {
   explainFsError,
-  explainServiceError, shellQuote, validNginxConfPath, ServerSession, parseServiceUnits, rankServiceUnits, parsePortInput, removeServerBlocks, ufwAllowsPort, parseCertRefs, parseMissingPaths, mergeNginxConf, nginxServerBlockSpans, maskedUnitFromUnitFiles, pickFailureLine, hasRealJournalOutput, classifyGateway };
+  explainServiceError, shellQuote, validNginxConfPath, ServerSession, parseServiceUnits, rankServiceUnits, parsePortInput, removeServerBlocks, ufwAllowsPort, parseCertRefs, parseMissingPaths, mergeNginxConf, nginxServerBlockSpans, maskedUnitFromUnitFiles, pickFailureLine, hasRealJournalOutput, classifyGateway, renderCaddyRoutes, parseCaddyDomains, removeCaddyDomainBlock };

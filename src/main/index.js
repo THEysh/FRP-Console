@@ -5596,9 +5596,9 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       // 缓存最近一次 nginx 检测：端口矩阵要用 80/443 是否在监听、是否被非 nginx 占用，
       // 又不想为它多跑一轮 SSH（服务器页进来就会先拉一次 nginx 状态）。
       lastNginxState = { ...det, externalGateway, frpsHttpPort, at: Date.now(), serverHost: serverSession.host };
-      // 同步反代状态：宿主机 frp-console.conf 或用户声明的外部网关（1Panel/Caddy 等），
+      // 同步反代状态：宿主机 frp-console.conf、托管 Caddy 或用户声明的外部网关（1Panel/Caddy 等），
       // 决定 http/https 代理的公网地址要不要带端口。
-      setProfileNginxProxy(prof.id, det.proxyConfigured || externalGateway);
+      setProfileNginxProxy(prof.id, det.proxyConfigured || det.caddyManaged || externalGateway);
       return ok({ ...det, externalGateway, frpsHttpPort });
     } catch (e) {
       return fail(String((e && e.message) || e));
@@ -5688,6 +5688,123 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       }
       pushState();
       return ok({ enabled, frpsHttpPort, state: serverState() });
+    } catch (e) {
+      return fail(String((e && e.message) || e));
+    }
+  });
+
+  /* 收集当前服务器下所有需要由 Caddy 自动 HTTPS 反代的域名与上游端口。 */
+  function collectCaddyRoutesForSession(frpsHttpPort = 8080) {
+    const sessionHost = String(serverSession.host || '').toLowerCase();
+    const subHost = String(sessionSubDomainHost() || '').trim().toLowerCase().replace(/^\.+/, '');
+    const routes = [];
+    const seen = new Set();
+    const addProxyList = (proxies) => {
+      for (const p of Array.isArray(proxies) ? proxies : []) {
+        const upstream = p.type === 'tcp' && Number(p.remotePort) > 0 ? Number(p.remotePort) : frpsHttpPort;
+        const domains = [];
+        if (Array.isArray(p.customDomains)) {
+          for (const d of p.customDomains) domains.push(String(d || '').trim().toLowerCase());
+        }
+        if (p.subdomain && subHost) {
+          domains.push(`${String(p.subdomain).trim().toLowerCase()}.${subHost}`);
+        }
+        for (const d of domains) {
+          if (!d || d.includes('*') || seen.has(d)) continue;
+          seen.add(d);
+          routes.push({ domain: d, upstreamPort: upstream });
+        }
+      }
+    };
+    const conns = Array.isArray(settings.connections) ? settings.connections : [];
+    for (const conn of conns) {
+      let m = null;
+      try { m = connectionModel(conn); } catch { m = null; }
+      if (!m) continue;
+      if (String(m.serverAddr || '').toLowerCase() === sessionHost) addProxyList(m.proxies);
+    }
+    if (model && String(model.serverAddr || '').toLowerCase() === sessionHost) {
+      addProxyList(model.proxies);
+    }
+    return routes;
+  }
+
+  /* 轻量 DNS 指向核对：提醒用户哪些域名还没把 A 记录指到当前服务器 IP。 */
+  async function checkCaddyDnsWarnings(domains = []) {
+    const dnsPromises = require('node:dns').promises;
+    const serverIp = String(serverSession.host || '').trim();
+    if (!serverIp || !domains.length) return [];
+    const warnings = [];
+    for (const d of domains.slice(0, 12)) {
+      try {
+        const ips = await Promise.race([
+          dnsPromises.resolve4(d),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000)),
+        ]);
+        if (!Array.isArray(ips) || !ips.includes(serverIp)) {
+          warnings.push(`${d} 当前解析为 ${(ips || []).join(', ') || '无记录'}（需指向 ${serverIp} 才会自动出证）`);
+        }
+      } catch {
+        warnings.push(`${d} 尚未解析到 ${serverIp}（请先在域名商添加 A 记录，生效后 Caddy 会自动申请证书）`);
+      }
+    }
+    return warnings;
+  }
+
+  /* 干净裸机一键安装 Caddy（自动 HTTPS，免 Cloudflare Token）：
+   * 仅允许在 80/443 空闲（clean）或已由本控制台托管（managed-caddy）的服务器上执行。 */
+  ipcMain.handle('server:caddy-setup', async () => {
+    if (!serverSession.connected) return fail('尚未连接服务器');
+    try {
+      const detect = await serverSession.detectNginx();
+      if (detect.gatewayMode !== 'clean' && detect.gatewayMode !== 'managed-caddy') {
+        return fail(
+          detect.gatewayMode === 'host-nginx'
+            ? '服务器已安装宿主机 nginx，请直接使用 nginx 共存模式，无需再安装 Caddy'
+            : `80/443 正被 ${detect.gatewayName || '其它服务'} 占用，为保护现有业务已拒绝安装 Caddy`,
+        );
+      }
+      const inst = await serverSession.installCaddy();
+      if (!inst.ok) return fail(inst.error || '安装 Caddy 失败');
+      const vhost = await ensureVhostPort('http').catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
+      const frpsHttpPort = (vhost.ok && Number(vhost.port)) || 8080;
+      const routes = collectCaddyRoutesForSession(frpsHttpPort);
+      const written = await serverSession.writeCaddyRoutes(routes);
+      if (!written.ok) return fail(written.error || '写入 Caddy 配置失败');
+      const prof = profileForSession(serverSession);
+      setProfileNginxProxy(prof.id, true);
+      const dnsWarnings = await checkCaddyDnsWarnings(written.domains || []);
+      pushState();
+      return ok({
+        domains: written.domains || [],
+        frpsHttpPort,
+        dnsWarnings,
+        state: serverState(),
+      });
+    } catch (e) {
+      return fail(String((e && e.message) || e));
+    }
+  });
+
+  /* 将当前服务器的代理域名同步到已托管的 Caddy 配置并热重载。 */
+  ipcMain.handle('server:caddy-sync', async () => {
+    if (!serverSession.connected) return fail('尚未连接服务器');
+    try {
+      const detect = await serverSession.detectNginx();
+      if (detect.gatewayMode !== 'managed-caddy') {
+        return fail('当前服务器未启用托管 Caddy');
+      }
+      const vhost = await ensureVhostPort('http').catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
+      const frpsHttpPort = (vhost.ok && Number(vhost.port)) || 8080;
+      const routes = collectCaddyRoutesForSession(frpsHttpPort);
+      const written = await serverSession.writeCaddyRoutes(routes);
+      if (!written.ok) return fail(written.error || '同步 Caddy 配置失败');
+      const dnsWarnings = await checkCaddyDnsWarnings(written.domains || []);
+      return ok({
+        domains: written.domains || [],
+        frpsHttpPort,
+        dnsWarnings,
+      });
     } catch (e) {
       return fail(String((e && e.message) || e));
     }

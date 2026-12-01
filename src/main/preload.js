@@ -116,6 +116,8 @@ contextBridge.exposeInMainWorld('FRP', {
   serverNginxSetup: (payload) => invoke('server:nginx-setup', payload),
   serverNginxFree: () => invoke('server:nginx-free'),
   serverNginxExternal: (payload) => invoke('server:nginx-external', payload),
+  serverCaddySetup: (payload) => invoke('server:caddy-setup', payload),
+  serverCaddySync: (payload) => invoke('server:caddy-sync', payload),
   serverNginxHealth: (payload) => invoke('server:nginx-health', payload),
   serverNginxRepair: (payload) => invoke('server:nginx-repair', payload),
   serverNginxConfView: (payload) => invoke('server:nginx-conf-view', payload),
