@@ -5462,10 +5462,21 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
   });
 
   let bootstrapCancelRequested = false;
+  let bootstrapInProgress = false;
 
   ipcMain.handle('server:bootstrap', async (event, payload = {}) => {
     if (!serverSession.connected) return fail('尚未连接服务器');
+    if (bootstrapInProgress) return fail('正在初始化 frps，请勿重复触发');
     bootstrapCancelRequested = false;
+    bootstrapInProgress = true;
+    try {
+      return await runBootstrapImpl(event, payload);
+    } finally {
+      bootstrapInProgress = false;
+    }
+  });
+
+  async function runBootstrapImpl(event, payload = {}) {
     const epoch = sessionEpoch;
     const generated = frpsConfig.preview(serverConfig.content || '', payload.fields || {});
     if (!generated.ok) {
@@ -5549,7 +5560,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       state: serverState(),
       appState: buildState(),
     });
-  });
+  }
 
   ipcMain.handle('server:bootstrap-cancel', async () => {
     bootstrapCancelRequested = true;
@@ -6245,6 +6256,14 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
   ipcMain.handle('server:control', async (event, payload = {}) => {
     const action = String(payload.action || '');
     if (!['start', 'stop', 'restart'].includes(action)) return fail('未知操作');
+    if (bootstrapInProgress) {
+      return fail('正在初始化 frps，请等待完成或先取消初始化', { state: serverState() });
+    }
+    const info = serverSession.info || {};
+    const frpsPresent = !!(info.frpsInstalled || info.hasUnit || info.processAlive || (info.docker && info.docker.name));
+    if (action === 'start' && !frpsPresent) {
+      return fail('服务器尚未安装 frps，请先执行「从零初始化 frps」', { state: serverState() });
+    }
     const epoch = sessionEpoch;
     const result = await serverSession.control(action);
     if (epoch !== sessionEpoch) return staleFail();

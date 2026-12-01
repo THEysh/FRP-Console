@@ -3053,8 +3053,17 @@ function renderServer(force = false) {
   const status = serverStatusLabel(info);
   const source = serverStatusSource(info);
   const osText = [info.os, info.kernel ? `内核 ${info.kernel}` : '', info.hostname ? `主机 ${info.hostname}` : ''].filter(Boolean).join(' · ') || '未知系统';
-  const canStart = status.key !== 'running';
-  const canStop = status.key !== 'stopped' || info.processAlive || info.dockerRunning;
+  const bootstrapping = !!s.installBusy;
+  const frpsPresent = !!(info.frpsInstalled || info.hasUnit || info.processAlive || (info.docker && info.docker.name));
+  const hasStartTarget = !!(info.hasUnit || (info.docker && info.docker.name) || (s.configPath && info.configExists !== false));
+  const canStart = !bootstrapping && frpsPresent && hasStartTarget && status.key !== 'running';
+  const canStop = !bootstrapping && frpsPresent && (status.key !== 'stopped' || info.processAlive || info.dockerRunning);
+  const heroStatus = bootstrapping
+    ? { key: 'abnormal', text: '正在初始化…', tone: 'amber' }
+    : (!frpsPresent ? { key: 'stopped', text: '未安装 frps', tone: 'amber' } : status);
+  const heroSource = bootstrapping
+    ? '正在安装并配置 frps'
+    : (!frpsPresent ? '尚未初始化' : (source || '状态来源未知'));
   const needsBootstrap = !info.dockerRunning && ((!info.frpsInstalled && info.version === 'unknown') || !s.configPath || info.configExists === false);
   /* 「正在运行」和「重启后还能自己起来」是两回事，状态卡上分开说。 */
   const boot = (() => {
@@ -3115,23 +3124,25 @@ function renderServer(force = false) {
         <div class="server-main">
       ${connCardMarkup()}
 
-      <section class="card server-status-card ${status.key}">
-        <div class="ss-light ${status.key}"></div>
+      <section class="card server-status-card ${heroStatus.key}">
+        <div class="ss-light ${heroStatus.key}"></div>
         <div class="ss-main">
           <div class="ss-top">
-            <h2>${status.text}</h2>
-            <span class="badge ${status.tone}"><span class="bdot"></span>${esc(source || '状态来源未知')}</span>
-            ${info.version && info.version !== 'unknown' ? `<span class="ss-version">frps ${esc(info.version)}</span>` : `<span class="ss-version muted" title="未在 PATH、进程目录或 Docker 中找到 frps 可执行文件">版本未识别</span>`}
+            <h2>${heroStatus.text}</h2>
+            <span class="badge ${heroStatus.tone}"><span class="bdot"></span>${esc(heroSource)}</span>
+            ${info.version && info.version !== 'unknown' ? `<span class="ss-version">frps ${esc(info.version)}</span>` : `<span class="ss-version muted" title="未在 PATH、进程目录或 Docker 中找到 frps 可执行文件">${frpsPresent ? '版本未识别' : '未安装'}</span>`}
           </div>
           <p class="ss-sub">${esc(osText)} · 运行时长 ${esc(info.uptime || '—')}</p>
           <div class="ss-actions">
-            <button class="btn ${canStart ? 'primary' : ''}" type="button" data-act="server.control" data-op="start" ${canStart ? '' : 'disabled'}>${icon('play')}<span>启动</span></button>
-            <button class="btn" type="button" data-act="server.control" data-op="stop" ${canStop ? '' : 'disabled'}>${icon('stop')}<span>停止</span></button>
-            <button class="btn" type="button" data-act="server.control" data-op="restart" ${canStop ? '' : 'disabled'}>${icon('restart')}<span>重启</span></button>
-            <button class="btn ghost" type="button" data-act="server.openlogs">${icon('terminal')}<span>frps 日志</span></button>
+            ${frpsPresent ? `
+              <button class="btn ${canStart ? 'primary' : ''}" type="button" data-act="server.control" data-op="start" ${canStart ? '' : 'disabled'}>${icon('play')}<span>启动</span></button>
+              <button class="btn" type="button" data-act="server.control" data-op="stop" ${canStop ? '' : 'disabled'}>${icon('stop')}<span>停止</span></button>
+              <button class="btn" type="button" data-act="server.control" data-op="restart" ${canStop ? '' : 'disabled'}>${icon('restart')}<span>重启</span></button>
+              <button class="btn ghost" type="button" data-act="server.openlogs" ${bootstrapping ? 'disabled' : ''}>${icon('terminal')}<span>frps 日志</span></button>
+            ` : `<span class="field-hint">${bootstrapping ? '正在下方卡片中执行初始化，请稍候…' : '请在下方「从零初始化 frps」卡片完成安装后启动服务'}</span>`}
             ${summary.webPort ? `<button class="btn ghost" type="button" data-act="server.open.dashboard">${icon('external')}<span>打开面板 :${summary.webPort}</span></button>` : ''}
             <button class="btn ghost" type="button" data-act="server.guide">${icon('shield')}<span>排错指南</span></button>
-            ${info.frpsInstalled ? `<button class="btn ghost danger-text" type="button" data-act="server.uninstall">${icon('trash')}<span>卸载</span></button>` : ''}
+            ${info.frpsInstalled ? `<button class="btn ghost danger-text" type="button" data-act="server.uninstall" ${bootstrapping ? 'disabled' : ''}>${icon('trash')}<span>卸载</span></button>` : ''}
           </div>
         </div>
       </section>
@@ -3140,16 +3151,16 @@ function renderServer(force = false) {
 
       ${needsBootstrap ? bootstrapCardMarkup(info, s) : ''}
 
-      ${boot.key === 'disabled' || boot.key === 'ephemeral'
+      ${frpsPresent && (boot.key === 'disabled' || boot.key === 'ephemeral')
         ? `<div class="note warn">${icon('alert')}<div><strong>服务器重启后 frps 不会自己起来</strong><br>${esc(info.bootText || '')}。${info.hasUnit ? `执行 <code>sudo systemctl enable --now ${esc(info.serviceName || 'frps')}</code> 可以修好。` : '建议改为 systemd 服务或用 docker --restart=always 托管。'}</div></div>`
         : ''}
 
       <section class="srv-metrics">
-        ${metricCard('frps 版本', info.version || 'unknown', info.versionSource || '', info.version === 'unknown' ? 'warn' : '')}
+        ${metricCard('frps 版本', info.version && info.version !== 'unknown' ? info.version : (frpsPresent ? 'unknown' : '未安装'), info.versionSource || '', !frpsPresent ? 'muted' : (info.version === 'unknown' ? 'warn' : ''))}
         ${metricCard('bindPort', summary.bindPort || '—', summary.bindAddr || '', '')}
         ${metricCard('Dashboard', summary.webPort ? `:${summary.webPort}` : '未启用', summary.webPort ? (summary.webUser || 'admin') : 'webServer 未配置', !summary.webPort ? 'muted' : '')}
-        ${metricCard('鉴权 Token', summary.authEnabled ? '已设置' : '未启用', summary.authEnabled ? '客户端需一致' : '不校验 token', !summary.authEnabled ? 'warn' : '')}
-        ${metricCard('开机自启', boot.label, boot.sub, boot.cls)}
+        ${metricCard('鉴权 Token', !frpsPresent ? '待初始化' : (summary.authEnabled ? '已设置' : '未启用'), !frpsPresent ? '初始化时自动生成' : (summary.authEnabled ? '客户端需一致' : '不校验 token'), !frpsPresent ? 'muted' : (!summary.authEnabled ? 'warn' : ''))}
+        ${metricCard('开机自启', !frpsPresent ? '待初始化' : boot.label, !frpsPresent ? '初始化时自动开启' : boot.sub, !frpsPresent ? 'muted' : boot.cls)}
       </section>
 
       ${dashRisk ? `<div class="note ${dashRisk.cls}">${icon('alert')}<div><strong>${esc(dashRisk.title)}</strong><br>${esc(dashRisk.detail)}
