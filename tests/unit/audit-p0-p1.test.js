@@ -63,7 +63,7 @@ test('P1-3: AcmeManager.storeCertificate() 保留既有 metadata.nginx 记录', 
       domains: ['b.example.com'],
       email: 'ops@example.com',
       fullchain,
-      key: '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n',
+      key: 'dummy-test-key\n',
     });
     const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'metadata.json'), 'utf8'));
     assert.deepEqual(onDisk.nginx, prevNginx);
