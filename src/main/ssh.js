@@ -1739,8 +1739,9 @@ class ServerSession {
     const listeners = this.parseListeners(ss.stdout || '');
     const p80 = listeners.filter((l) => l.port === 80);
     const p443 = listeners.filter((l) => l.port === 443);
-    const port80Conflict = p80.some((l) => l.process && !/^nginx$/i.test(l.process));
-    const port443Conflict = p443.some((l) => l.process && !/^nginx$/i.test(l.process));
+    const isHostNginxListener = (l) => installed && /^nginx$/i.test(String((l && l.process) || ''));
+    const port80Conflict = p80.some((l) => !isHostNginxListener(l));
+    const port443Conflict = p443.some((l) => !isHostNginxListener(l));
     let dockerContainers = [];
     if (port80Conflict || port443Conflict) {
       const dps = await this.exec("docker ps --format '{{.Names}}\\t{{.Image}}\\t{{.Ports}}' 2>/dev/null || true", 8000);
@@ -3170,9 +3171,8 @@ class ServerSession {
  *   - unknown-conflict : 其它非 Web 进程占用 80/443（只提示进程名与 PID，不提供一键强杀） */
 function classifyGateway({ installed = false, managedBy = '', caddyManaged = false, p80 = [], p443 = [], dockerContainers = [] } = {}) {
   const allListeners = [...(p80 || []), ...(p443 || [])];
-  const nonNginx = allListeners.filter((l) => l && l.process && !/^nginx$/i.test(l.process));
   // 若本控制台已托管 Caddy 且 80/443 由 caddy 占用（或空闲），优先识别为 managed-caddy
-  if (caddyManaged && (nonNginx.length === 0 || nonNginx.every((l) => /^caddy$/i.test(l.process)))) {
+  if (caddyManaged && (allListeners.length === 0 || allListeners.every((l) => /^caddy$/i.test(String((l && l.process) || ''))))) {
     return {
       mode: 'managed-caddy',
       gatewayName: 'Caddy（自动 HTTPS）',
@@ -3181,8 +3181,19 @@ function classifyGateway({ installed = false, managedBy = '', caddyManaged = fal
       dockerNetworkHint: '',
     };
   }
-  if (nonNginx.length > 0) {
-    const procs = Array.from(new Set(nonNginx.map((l) => String(l.process || '').trim()).filter(Boolean)));
+  // 80/443 有监听时，只有明确属于「宿主机已装 nginx」才算 host-nginx，绝不允许回落到 clean
+  if (allListeners.length > 0) {
+    const allHostNginx = installed && allListeners.every((l) => /^nginx$/i.test(String((l && l.process) || '')));
+    if (allHostNginx) {
+      return {
+        mode: 'host-nginx',
+        gatewayName: managedBy ? `${managedBy} nginx` : 'nginx',
+        gatewayKind: 'nginx',
+        isDocker: false,
+        dockerNetworkHint: '',
+      };
+    }
+    const procs = Array.from(new Set(allListeners.map((l) => String((l && l.process) || '').trim()).filter(Boolean)));
     const procBlob = procs.join(' ').toLowerCase();
     const isDockerProc = /docker-proxy|containerd|podman|rootlesskit/i.test(procBlob);
 
@@ -3190,7 +3201,7 @@ function classifyGateway({ installed = false, managedBy = '', caddyManaged = fal
       const ports = String(c.ports || '');
       const text = `${c.name || ''} ${c.image || ''}`.toLowerCase();
       return /(:80->|:443->|0\.0\.0\.0:80\b|0\.0\.0\.0:443\b|\[::\]:80\b|\[::\]:443\b)/.test(ports)
-        || /1panel.*openresty|openresty|nginx-proxy-manager|caddy|traefik/.test(text);
+        || /1panel.*openresty|openresty|nginx-proxy-manager|nginx|caddy|traefik|baota|bt-panel/.test(text);
     });
     const matchContainer = (re) => webContainers.find((c) => re.test(`${c.name || ''} ${c.image || ''}`));
 
@@ -3253,6 +3264,16 @@ function classifyGateway({ installed = false, managedBy = '', caddyManaged = fal
         dockerNetworkHint: '',
       };
     }
+    const cNginx = matchContainer(/nginx|baota|bt-panel/i);
+    if (cNginx || (!installed && procs.length > 0 && procs.every((p) => /^nginx$/i.test(p)))) {
+      return {
+        mode: 'external-gateway',
+        gatewayName: cNginx ? `Docker 网关（${cNginx.name}）` : 'Docker / 容器 nginx',
+        gatewayKind: 'docker-nginx',
+        isDocker: true,
+        dockerNetworkHint: 'host 网络容器填 http://127.0.0.1:<端口>，桥接容器填宿主机网关 IP（如 172.17.0.1:<端口>）',
+      };
+    }
     if (isDockerProc || webContainers.length > 0) {
       const hitName = webContainers[0] ? webContainers[0].name : '';
       return {
@@ -3265,7 +3286,7 @@ function classifyGateway({ installed = false, managedBy = '', caddyManaged = fal
     }
     return {
       mode: 'unknown-conflict',
-      gatewayName: procs.join('、') || '其它进程',
+      gatewayName: procs.join('、') || '未知进程（当前账号无权读取进程名）',
       gatewayKind: 'unknown',
       isDocker: false,
       dockerNetworkHint: '',

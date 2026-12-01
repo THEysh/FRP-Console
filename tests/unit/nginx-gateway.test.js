@@ -83,3 +83,36 @@ test('classifyGateway：未知非 Web 进程占 80/443 → unknown-conflict', ()
   assert.equal(g.mode, 'unknown-conflict');
   assert.equal(g.gatewayName, 'python3');
 });
+
+test('classifyGateway：Docker host 网络 nginx（宿主机未装 nginx）不误判为 clean', () => {
+  const g = classifyGateway({
+    installed: false,
+    p80: [{ port: 80, process: 'nginx', pids: [1201] }],
+    p443: [{ port: 443, process: 'nginx', pids: [1201] }],
+    dockerContainers: [
+      { name: 'web-nginx', image: 'nginx:alpine', ports: '' },
+    ],
+  });
+  assert.equal(g.mode, 'external-gateway');
+  assert.equal(g.gatewayKind, 'docker-nginx');
+  assert.equal(g.isDocker, true);
+
+  // 即使 docker ps 没返回，只要宿主机未装 nginx 但 80/443 有 nginx 监听，也归类为容器 nginx
+  const noDps = classifyGateway({
+    installed: false,
+    p80: [{ port: 80, process: 'nginx', pids: [1202] }],
+    p443: [],
+  });
+  assert.equal(noDps.mode, 'external-gateway');
+  assert.equal(noDps.gatewayKind, 'docker-nginx');
+});
+
+test('classifyGateway：非 root 权限 ss 读不到进程名（process=""）时不误判为 clean', () => {
+  const g = classifyGateway({
+    installed: false,
+    p80: [{ port: 80, process: '', pids: [] }],
+    p443: [{ port: 443, process: '', pids: [] }],
+  });
+  assert.equal(g.mode, 'unknown-conflict');
+  assert.match(g.gatewayName, /无权读取进程名/);
+});
