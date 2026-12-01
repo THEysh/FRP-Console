@@ -138,7 +138,9 @@ class FrpcManager extends EventEmitter {
   }
 
   get isChildAlive() {
-    return !!(this.child && this.child.exitCode === null && !this.child.killed);
+    // 不用 !this.child.killed：Node 在 child.kill() 调用瞬间就把 killed 置 true（即便进程忽略 SIGTERM 还在跑），
+    // 会导致后续 SIGKILL 升级与退出兜底全变成死代码。
+    return !!(this.child && this.child.exitCode === null && this.child.signalCode === null);
   }
 
   origin() {
@@ -491,9 +493,8 @@ class FrpcManager extends EventEmitter {
       this.refresh().catch(() => {});
     });
     child.once('exit', (code, signal) => {
-      /* frpc 被 /api/stop 停下时，如果当时还没登录上 frps，会以 code 1 退出并打印
-       * “login to the server failed…”。这是用户主动停的，不是故障——不记成 error，
-       * 否则概览会一直停在“连不上服务器”，看不出隧道其实已经停了。 */
+      // 只清理当前子进程句柄，防止旧进程延迟 exit 误清掉重启后新拉起的 child 引用
+      if (this.child !== child) return;
       const intentional = this.stopping;
       this.stopping = false;
       this.child = null;
@@ -520,7 +521,8 @@ class FrpcManager extends EventEmitter {
     if (!up.ok) {
       const detail = up.error;
       if (this.isChildAlive) {
-        // 进程仍在运行但 API 没起来，通常表示配置里没有启用 webServer
+        // API 未就绪时清理刚拉起的子进程，避免后续重试覆盖 this.child 造成孤儿 frpc 进程泄漏
+        await this.stopManaged().catch(() => {});
         return { ok: false, error: `frpc 已启动但管理 API 不可用：${detail}` };
       }
       return { ok: false, error: this.lastExit && this.lastExit.error ? this.lastExit.error : detail };

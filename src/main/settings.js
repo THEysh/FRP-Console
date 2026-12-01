@@ -601,7 +601,9 @@ function clearCloudflareToken() {
 }
 
 function save(patch) {
-  cached = sanitizeSettings({ ...load(), ...(patch || {}) });
+  const prev = load();
+  const prevActiveId = String(prev.activeConnectionId || '');
+  cached = sanitizeSettings({ ...prev, ...(patch || {}) });
   cached.version = 2;
   cached.servers = normalizeServers(cached.servers);
   delete cached.server;
@@ -610,7 +612,7 @@ function save(patch) {
   const incoming = connections.migrateConnections(cached);
   let list = incoming.connections;
   const wantedActive = String((patch && patch.activeConnectionId) || '');
-  const switching = !!(wantedActive && wantedActive !== incoming.activeConnectionId
+  const switching = !!(wantedActive && wantedActive !== prevActiveId
     && list.some((item) => item.id === wantedActive));
   const activeId = switching ? wantedActive : incoming.activeConnectionId;
   if (switching) {

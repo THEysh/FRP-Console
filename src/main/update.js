@@ -235,6 +235,7 @@ async function download() {
   if (!status.supported) return snapshot();
   // 只认“确认过的新版本”：检查失败留下的 error 不该放行下载
   if (!availableVersion || status.state === 'downloading') return snapshot();
+  emit({ state: 'downloading', percent: 0, message: '正在连接更新服务器…' });
   try {
     await autoUpdater.downloadUpdate();
   } catch (e) {

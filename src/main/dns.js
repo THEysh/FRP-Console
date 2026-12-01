@@ -167,9 +167,11 @@ class CloudflareDns {
    * 名字不带通配符时就是 A 记录；带 *. 时 Cloudflare 存的名字本身就是 "*.x"。
    * 已存在同名 A 记录则更新其 content，不存在才新建。 */
   async setARecord(domain, ip) {
-    const name = stripWildcard(domain);
-    const zoneId = await this._zoneId(name);
-    const host = name === apexOf(name) ? name : name;
+    const rawHost = String(domain || '').trim().toLowerCase().replace(/\.+$/, '');
+    const zoneLookup = stripWildcard(rawHost);
+    const zoneId = await this._zoneId(zoneLookup);
+    // 保留通配符前缀 `*.`，避免把 `*.example.com` 误写到根域名 `example.com`
+    const host = rawHost;
     const list = await requestJson(`${this.base}/zones/${zoneId}/dns_records?type=A&name=${encodeURIComponent(host)}`, {
       method: 'GET',
       headers: this._headers(),

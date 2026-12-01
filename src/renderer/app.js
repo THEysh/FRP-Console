@@ -1929,9 +1929,12 @@ async function refreshServerInfo(force = false) {
   if (!S.server.connected || S.server.rechecking) return;
   const now = Date.now();
   if (!force && now - (S.server.infoAt || 0) < 30000) return;
+  const seq = S.server.seq;
+  const sid = S.server.sessionServerId;
   S.server.rechecking = true;
   try {
     const res = await FRP.serverRecheck();
+    if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
     if (!res || !res.ok || !res.data) return;
     const next = res.data.info || null;
     if (!next) return;
@@ -1944,6 +1947,7 @@ async function refreshServerInfo(force = false) {
      * 否则「配置文件」卡片里还是连接时那份旧内容。 */
     if (res.data.drifted) {
       const snap = await FRP.serverState();
+      if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
       if (snap && snap.ok && snap.data) {
         applyServerState(snap.data, serverSeq());
         if (S.view === 'server') renderServer(true);
@@ -1958,6 +1962,8 @@ async function refreshServerInfo(force = false) {
 
 async function loadServerNginx(silent = false) {
   if (!S.server.connected) return;
+  const seq = S.server.seq;
+  const sid = S.server.sessionServerId;
   if (!silent) S.server.nginx = { ...(S.server.nginx || {}), loading: true };
   if (S.view === 'server') renderServer(true);
   let res = null;
@@ -1966,6 +1972,7 @@ async function loadServerNginx(silent = false) {
   } catch (e) {
     res = { ok: false, error: '读取 nginx 状态失败：' + String((e && e.message) || e) };
   }
+  if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
   S.server.nginxReady = true;
   if (res && res.ok) {
     S.server.nginx = { ...(S.server.nginx || {}), ...res.data, loading: false };
@@ -1981,12 +1988,16 @@ async function loadServerNginx(silent = false) {
 async function loadServerNginxHealth({ force = false, silent = true } = {}) {
   if (!S.server.connected) return;
   if (S.server.nginxHealthBusy) return;
+  const seq = S.server.seq;
+  const sid = S.server.sessionServerId;
   S.server.nginxHealthBusy = true;
   try {
     const res = await FRP.serverNginxHealth({ force });
+    if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
     if (res && res.ok) S.server.nginxHealth = { ...res.data, error: '' };
     else if (res && !res.ok) S.server.nginxHealth = { error: res.error || '配置体检失败' };
   } catch (e) {
+    if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
     S.server.nginxHealth = { error: String((e && e.message) || e) };
   } finally {
     S.server.nginxHealthBusy = false;
@@ -1995,9 +2006,17 @@ async function loadServerNginxHealth({ force = false, silent = true } = {}) {
 }
 async function loadServerFirewall(silent = false) {
   if (!S.server.connected) return;
+  const seq = S.server.seq;
+  const sid = S.server.sessionServerId;
   if (!silent) S.server.firewall = { ...(S.server.firewall || {}), loading: true };
   if (S.view === 'server') renderServer(true);
-  const res = await FRP.serverFirewallState();
+  let res = null;
+  try {
+    res = await FRP.serverFirewallState();
+  } catch (e) {
+    res = { ok: false, error: '检测防火墙失败：' + String((e && e.message) || e) };
+  }
+  if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
   S.server.firewallReady = true;
   if (res && res.ok) {
     S.server.firewall = { ...(S.server.firewall || {}), ...res.data, loading: false };
@@ -2010,7 +2029,10 @@ async function loadServerFirewall(silent = false) {
 /* 一键配置宿主机 nginx 反代：遇 80/443 被外部网关或其它进程占用时绝不强杀、也不安装宿主机 nginx，
  * 直接刷新为对应共存指引，避免误伤 1Panel / Caddy / Traefik 等现有线上服务。 */
 async function runNginxSetup() {
+  const seq = S.server.seq;
+  const sid = S.server.sessionServerId;
   const res = await FRP.serverNginxSetup();
+  if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
   if (!res || !res.ok) { toastResult(res); return; }
   if (res.data && res.data.conflict) {
     const gw = res.data.gatewayName || '其它服务';
@@ -2388,7 +2410,7 @@ function nginxCardMarkup() {
   const gatewayMode = n.gatewayMode || (conflict ? 'unknown-conflict' : (installed ? 'host-nginx' : 'clean'));
   const gatewayName = n.gatewayName || [n.port80By, n.port443By].filter(Boolean).join('、') || '外部网关';
   const externalEnabled = !!n.externalGateway;
-  const frpsHttpPort = Number(n.frpsHttpPort || (S.server.config && S.server.config.summary && S.server.config.summary.vhostHTTPPort) || 0);
+  const frpsHttpPort = Number(n.frpsHttpPort || (S.server.summary && S.server.summary.vhostHTTPPort) || 0);
   const certsList = Array.isArray(n.certs) ? n.certs : (n.certs ? [n.certs] : []);
   const hasTls = certsList.length > 0;
   const httpsListening = !n.port443Free;
@@ -2501,7 +2523,7 @@ function nginxCardMarkup() {
         <div class="note ${externalEnabled ? '' : 'warn'}">${icon(externalEnabled ? 'check' : 'globe')}<div><strong>${esc(gatewayName)} 共存配置指引（零冲突）</strong><br>1. 点击下方「${externalEnabled ? '关闭外部网关标记' : '启用外部网关共存'}」会自动开启 frps HTTP vhost（当前端口：<code>${esc(String(frpsHttpPort || '待开启，默认 8080'))}</code>）。<br>2. 在 ${esc(gatewayName)} 中新增反向代理站点并开启 HTTPS，代理目标填 <code>${esc(upstreamAddr)}</code>（确保透传 <code>Host</code> 头）。${n.dockerNetworkHint ? `<br><span class="field-hint">${esc(n.dockerNetworkHint.replace('<端口>', String(frpsHttpPort || 8080)))}</span>` : ''}</div></div>
         <div class="gw-actions-bar">
           <button class="btn ${externalEnabled ? '' : 'primary'}" type="button" data-act="server.nginx.external" data-enabled="${externalEnabled ? '0' : '1'}" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon(externalEnabled ? 'check' : 'globe')}<span>${S.server.nginxBusy ? '处理中…' : (externalEnabled ? '关闭外部网关标记' : '启用外部网关共存')}</span></button>
-          <button class="btn" type="button" data-act="copy" data-val="${esc(upstreamAddr)}">${icon('copy')}<span>复制上游地址 ${esc(upstreamAddr)}</span></button>
+          <button class="btn" type="button" data-act="copy" data-text="${esc(upstreamAddr)}">${icon('copy')}<span>复制上游地址 ${esc(upstreamAddr)}</span></button>
           <button class="btn ghost" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>管理 / 签发证书</span></button>
         </div>
       </div>`;
@@ -2552,7 +2574,7 @@ function fwSpecRange(spec) {
 function firewallCardMarkup() {
   const f = S.server.firewall || {};
   const title = '端口与连通';
-  if (!f) {
+  if (!S.server.firewall) {
     return `<section class="card"><div class="card-head"><div class="ch-icon">${icon('shield')}</div><div class="grow"><h3>${title}</h3><p>检测每个端口的「监听 / 规则 / 实测」，定位到底拦在哪一层。</p></div></div><div class="field-hint" style="padding:0 16px 12px">检测中…</div></section>`;
   }
   if (f.error) {
@@ -3015,7 +3037,7 @@ async function openShellTerm() {
     term.focus();
   } catch (e) {
     disposeShellTerm(false);
-    toast(String((e && e.message) || e), 'error');
+    toast('error', '打开终端失败', String((e && e.message) || e));
     renderServer(true);
   }
 }
@@ -3897,6 +3919,7 @@ async function autoConnectActiveProfile() {
   if (S.server.autoConnecting || S.server.connecting) return;
 
   const myConnectId = ++S.server.connectReqId;
+  serverSeq();
   S.server.autoConnecting = true;
   S.server.connectProgress = { label: `正在连接 ${targetHost}:${targetPort}…`, percent: 15, host: targetHost };
   if (S.view === 'server') renderServer(true);
@@ -4434,6 +4457,7 @@ async function connectServer(btn, options = undefined) {
    * 立即显示实时进度条，并在连接前清掉残留的自动连接态。 */
   const payload = { host, port, username, password, remember, connectionId: (S.state && S.state.activeConnectionId) || '' };
   const myConnectId = ++S.server.connectReqId;
+  serverSeq();
   S.server.connecting = true;
   S.server.autoConnecting = false;
   S.server.connectProgress = { label: `正在连接 ${host}:${port}…`, percent: 15, host };
@@ -4806,36 +4830,47 @@ const SELFTEST_OK = '服务器就绪';
 async function runServerSelfTest() {
   const st = S.server.selftest || {};
   if (st.busy) return;
-  S.server.selftest = {
+  const seq = S.server.seq;
+  const run = {
     busy: true,
     conclusion: '',
     steps: Object.fromEntries(SELFTEST_LAYERS.map((key) => [key, { state: 'idle' }])),
   };
+  S.server.selftest = run;
   renderSelfTest();
   let failure = '';
-  for (const layer of SELFTEST_LAYERS) {
-    S.server.selftest.steps[layer] = { state: 'running' };
-    renderSelfTest();
-    const res = await FRP.serverSelfTest(layer);
-    const data = res && res.ok ? res.data : { ok: false, reason: res ? res.error : '检查失败' };
-    const warnFlag = !!(res && res.ok && res.data && res.data.warn);
-    S.server.selftest.steps[layer] = {
-      state: data.ok ? 'ok' : 'fail',
-      warn: data.ok ? warnFlag : false,
-      detail: data.detail || '',
-      reason: data.reason || data.detail || '',
-      ms: data.ms || 0,
-    };
-    if (!data.ok) {
-      failure = data.reason || data.detail || '检查失败';
-      const later = SELFTEST_LAYERS.slice(SELFTEST_LAYERS.indexOf(layer) + 1);
-      for (const key of later) S.server.selftest.steps[key] = { state: 'skipped' };
-      break;
+  let aborted = false;
+  try {
+    for (const layer of SELFTEST_LAYERS) {
+      if (S.server.selftest !== run || S.server.seq !== seq) { aborted = true; return; }
+      run.steps[layer] = { state: 'running' };
+      renderSelfTest();
+      const res = await FRP.serverSelfTest(layer).catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
+      if (S.server.selftest !== run || S.server.seq !== seq) { aborted = true; return; }
+      const data = res && res.ok ? res.data : { ok: false, reason: res ? res.error : '检查失败' };
+      const warnFlag = !!(res && res.ok && res.data && res.data.warn);
+      run.steps[layer] = {
+        state: data.ok ? 'ok' : 'fail',
+        warn: data.ok ? warnFlag : false,
+        detail: data.detail || '',
+        reason: data.reason || data.detail || '',
+        ms: data.ms || 0,
+      };
+      if (!data.ok) {
+        failure = data.reason || data.detail || '检查失败';
+        const later = SELFTEST_LAYERS.slice(SELFTEST_LAYERS.indexOf(layer) + 1);
+        for (const key of later) run.steps[key] = { state: 'skipped' };
+        break;
+      }
+      renderSelfTest();
     }
-    renderSelfTest();
+  } finally {
+    if (S.server.selftest === run) {
+      run.busy = false;
+      if (!aborted) run.conclusion = failure || SELFTEST_OK;
+    }
   }
-  S.server.selftest.busy = false;
-  S.server.selftest.conclusion = failure || SELFTEST_OK;
+  if (aborted || S.server.selftest !== run || S.server.seq !== seq) return;
   refreshServerInfo(true).catch(() => {});
   renderSelfTest();
   if (failure) {
@@ -5118,7 +5153,7 @@ function openCertRefsModal({ domain, certPath, keyPath, connectionId = '', refs 
           <button class="btn" type="button" id="cr-disable" ${disableable.length ? '' : 'disabled'}>停用这些站点并删除证书</button>
           <div class="field-hint" style="margin-top:6px">
             ${disableable.length
-              ? `把 <code>${esc(disableable.map((f) => f.split('/').pop()).join('</code>、<code>'))}</code> 改名成 <code>*.disabled-frpconsole-&lt;时间戳&gt;</code>（nginx 只加载 *.conf，所以站点会下线），校验通过后重载；想恢复就把文件名改回去。`
+              ? `把 ${disableable.map((f) => `<code>${esc(f.split('/').pop())}</code>`).join('、')} 改名成 <code>*.disabled-frpconsole-&lt;时间戳&gt;</code>（nginx 只加载 *.conf，所以站点会下线），校验通过后重载；想恢复就把文件名改回去。`
               : '这些引用都在本程序生成的 frp-console.conf 里，请到「服务器 → HTTPS 域名反代」卡片里重新配置。'}
           </div>
         </div>
@@ -6125,6 +6160,7 @@ async function switchActiveConnection(id, { openServerView = false } = {}) {
 
   const mySwitchId = ++S.server.switchReqId;
   S.server.connectReqId += 1;
+  serverSeq();
   if (shellState.open || shellState.term) disposeShellTerm(false);
   S.server.loaded = true;
   S.server.switching = true;
@@ -6367,10 +6403,12 @@ async function handleAction(act, dataset, btn) {
         } else toastResult(res);
         break;
       }
-      case 'copy':
-        await FRP.copy(dataset.text || '');
-        toast('success', '已复制到剪贴板', dataset.text || '');
+      case 'copy': {
+        const copyVal = dataset.text || dataset.val || '';
+        await FRP.copy(copyVal);
+        toast('success', '已复制到剪贴板', copyVal);
         break;
+      }
       case 'open':
         if (dataset.url) FRP.openUrl(dataset.url);
         break;
@@ -6719,9 +6757,9 @@ async function handleAction(act, dataset, btn) {
             const prev = (S.server.firewall && S.server.firewall.opened) || [];
             const merged = [...new Set([...prev, ...now])];
             S.server.firewall = { ...(S.server.firewall || {}), opened: merged, notes: (res.data && res.data.notes) || [] };
-            toast(`已放行端口${now.length ? `：${now.join('、')}` : ''}`);
+            toast('success', '端口已放行', now.length ? now.join('、') : '规则已更新');
           } else {
-            toast((res && res.error) || '放行失败', 'error');
+            toast('error', '放行失败', (res && res.error) || '');
           }
         } finally {
           S.server.firewallBusy = false;
@@ -6791,9 +6829,9 @@ async function handleAction(act, dataset, btn) {
             const prev = (S.server.firewall && S.server.firewall.opened) || [];
             const merged = [...new Set([...prev, ...now])];
             S.server.firewall = { ...(S.server.firewall || {}), opened: merged, notes: (res.data && res.data.notes) || [] };
-            toast(`已安装并启用防火墙${now.length ? `，已放行：${now.join('、')}` : ''}`);
+            toast('success', '已安装并启用防火墙', now.length ? `已放行：${now.join('、')}` : '');
           } else {
-            toast((res && res.error) || '安装防火墙失败', 'error');
+            toast('error', '安装防火墙失败', (res && res.error) || '');
           }
         } finally {
           S.server.firewallBusy = false;
@@ -6807,7 +6845,7 @@ async function handleAction(act, dataset, btn) {
         const text = (input && input.value || '').trim();
         const proto = (protoSel && protoSel.value) || 'both';
         if (!text) {
-          toast('请输入要放行的端口', 'error');
+          toast('error', '请输入要放行的端口');
           if (input) input.focus();
           break;
         }
@@ -6820,9 +6858,9 @@ async function handleAction(act, dataset, btn) {
             /* 放行后重新读防火墙真实规则，列表立即出现刚放行的端口。 */
             await loadServerFirewall(true);
             const now = (res.data && res.data.opened) || [];
-            toast(`已放行：${now.join('、')}`);
+            toast('success', '端口已放行', now.join('、'));
           } else {
-            toast((res && res.error) || '放行失败', 'error');
+            toast('error', '放行失败', (res && res.error) || '');
           }
         } finally {
           S.server.firewallBusy = false;
@@ -6834,7 +6872,7 @@ async function handleAction(act, dataset, btn) {
       }
       case 'server.firewall.close': {
         const checked = [...document.querySelectorAll('.fw-rule-del:checked')];
-        if (!checked.length) { toast('请先勾选要删除的规则', 'error'); break; }
+        if (!checked.length) { toast('error', '请先勾选要删除的规则'); break; }
         const specs = checked.map((c) => c.value);
         if (S.server.firewallBusy) break;
         const okConfirm = await confirmDialog({
@@ -6853,10 +6891,11 @@ async function handleAction(act, dataset, btn) {
           if (res && res.ok) {
             const removed = (res.data && res.data.removed) || [];
             const notes = (res.data && res.data.notes) || [];
-            toast(removed.length ? `已删除规则：${removed.join('、')}` : '没有规则被删除（规则可能已不存在）', removed.length ? undefined : 'error');
-            if (notes.length) toast(notes.join('；'), 'error');
+            if (removed.length) toast('success', '已删除防火墙规则', removed.join('、'));
+            else toast('warn', '没有规则被删除', '规则可能已不存在');
+            if (notes.length) toast('warn', '防火墙提示', notes.join('；'));
           } else {
-            toast((res && res.error) || '删除规则失败', 'error');
+            toast('error', '删除规则失败', (res && res.error) || '');
           }
         } finally {
           S.server.firewallBusy = false;
@@ -7456,7 +7495,10 @@ async function handleAction(act, dataset, btn) {
         const w = S.certs.wizard;
         const hasToken = !!((S.certs.dns || {}).hasToken);
         const certsLen = (S.certs.list || []).length;
-        const cur = w.expanded === undefined ? !(hasToken && certsLen) : w.expanded;
+        const caddyCertCount = (((S.certs.server || {}).certs) || []).filter((c) => c && c.source === 'caddy').length;
+        const activeCaddy = !!(S.server && S.server.nginx && S.server.nginx.gatewayMode === 'managed-caddy');
+        const hasCaddyActive = activeCaddy || caddyCertCount > 0;
+        const cur = w.expanded === undefined ? !(hasCaddyActive || (hasToken && certsLen)) : w.expanded;
         w.expanded = !cur;
         renderCerts(true);
         break;
@@ -7613,7 +7655,7 @@ async function handleAction(act, dataset, btn) {
         /* 先问主进程「有没有代理在用这张证书」：https2http/https2https 的 crtPath 指向它，
          * 删了之后 frpc 会拒绝加载整份配置（所有代理一起起不来），必须在确认框里说清楚。 */
         const probe = await FRP.certRemove(domain, { dryRun: true }).catch(() => null);
-        const usedBy = (probe && probe.usedBy) || [];
+        const usedBy = (probe && probe.ok && probe.data && Array.isArray(probe.data.usedBy)) ? probe.data.usedBy : [];
         openModal(`
           <div class="modal" style="width:460px">
             <div class="modal-head">
@@ -7755,14 +7797,13 @@ async function withBusy(btn, fn) {
     const original = btn.innerHTML;
     btn.innerHTML = `<span class="spinner-sm"></span><span>处理中…</span>`;
     try {
-      await fn();
+      return await fn();
     } finally {
       btn.disabled = false;
       btn.innerHTML = original;
     }
-  } else {
-    await fn();
   }
+  return await fn();
 }
 
 /* ---------------------------- 代理表单 ---------------------------- */
@@ -8352,7 +8393,7 @@ function confirmDialog({ title = '确认', body = '', confirmText = '确定', ca
           <button class="btn" type="button" id="cd-cancel">${esc(cancelText)}</button>
           <button class="btn ${danger ? 'danger' : 'primary'}" type="button" id="cd-ok">${esc(confirmText)}</button>
         </div>
-      </div>`);
+      </div>`, { onClose: () => finish(false) });
     const on = (id, value) => {
       const el = $(`#${id}`);
       if (el) el.addEventListener('click', () => finish(value));
@@ -8391,7 +8432,7 @@ function promptDialog({ title = '请输入', label = '', value = '', placeholder
           <button class="btn" type="button" id="pd-cancel">取消</button>
           <button class="btn primary" type="button" id="pd-ok">${esc(confirmText)}</button>
         </div>
-      </div>`);
+      </div>`, { onClose: () => finish(null) });
     const input = $('#pd-input');
     if (input) {
       input.focus();
@@ -8432,7 +8473,7 @@ function confirmNginxPortConflict(conflicts = []) {
           <button class="btn" type="button" id="pc-cancel">取消</button>
           <button class="btn danger" type="button" id="pc-kill">${icon('alert')}<span>终止占用进程并继续</span></button>
         </div>
-      </div>`);
+      </div>`, { onClose: () => finish('cancel') });
     const on = (id, value) => { const el = $(`#${id}`); if (el) el.addEventListener('click', () => finish(value)); };
     on('pc-kill', 'kill');
     on('pc-cancel', 'cancel');
@@ -8464,7 +8505,7 @@ function confirmFrpsPortConflict(details = []) {
           <button class="btn danger" type="button" id="fc-kill">${icon('alert')}<span>终止占用进程</span></button>
           <button class="btn primary" type="button" id="fc-remap">${icon('reload')}<span>自动换端口并保存</span></button>
         </div>
-      </div>`);
+      </div>`, { onClose: () => finish('cancel') });
     const on = (id, value) => { const el = $(`#${id}`); if (el) el.addEventListener('click', () => finish(value)); };
     on('fc-remap', 'remap');
     on('fc-kill', 'kill');
@@ -8514,11 +8555,15 @@ function confirmDeleteProxy(name, connId = '') {
 
 /* ----------------------------- 模态框 ---------------------------- */
 
-function openModal(html) {
+function openModal(html, { onClose } = {}) {
+  const prevOnClose = S.modalOnClose;
+  S.modalOnClose = null;
+  if (typeof prevOnClose === 'function') prevOnClose();
   const root = $('#modal-root');
   root.innerHTML = `<div class="modal-backdrop" data-act="modal.close"></div>${html}`;
   root.classList.add('open');
   S.modalOpen = true;
+  S.modalOnClose = typeof onClose === 'function' ? onClose : null;
   const backdrop = root.querySelector('.modal-backdrop');
   if (backdrop) backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeModal(); });
 }
@@ -8526,10 +8571,13 @@ function openModal(html) {
 function closeModal() {
   const root = $('#modal-root');
   if (!root) return;
+  const cb = S.modalOnClose;
+  S.modalOnClose = null;
   root.classList.remove('open');
   root.innerHTML = '';
   S.modalOpen = false;
   S.proxyEdit = null;
+  if (typeof cb === 'function') cb();
 }
 
 /* 证书签发 / 续期的进度条弹窗：签发 DNS-01 要等权威 DNS 传播 + LE 验证，

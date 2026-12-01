@@ -119,8 +119,13 @@ function normalizeProxy(raw, options = {}) {
   if (Array.isArray(proxy.locations)) proxy.locations = proxy.locations.map(String).filter(Boolean);
   if (isPlainObject(proxy.transport)) {
     proxy.transport = { ...proxy.transport };
-    for (const key of ['useCompression', 'useEncryption', 'proxyProtocolVersion']) {
+    for (const key of ['useCompression', 'useEncryption']) {
       if (proxy.transport[key] !== undefined) proxy.transport[key] = proxy.transport[key] === true || String(proxy.transport[key]) === 'true';
+    }
+    if (proxy.transport.proxyProtocolVersion !== undefined) {
+      const ppv = String(proxy.transport.proxyProtocolVersion).trim().toLowerCase();
+      if (ppv === 'v1' || ppv === 'v2') proxy.transport.proxyProtocolVersion = ppv;
+      else delete proxy.transport.proxyProtocolVersion;
     }
   }
   return proxy;

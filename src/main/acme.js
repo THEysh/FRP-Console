@@ -266,11 +266,14 @@ class AcmeManager {
     const chain = chainPems.slice(1).join('\n');
     const info = acme.crypto.readCertificateInfo(fullchain);
 
+    const metaPath = path.join(dir, 'metadata.json');
+    const prev = readJson(metaPath, null) || {};
     fs.writeFileSync(path.join(dir, 'fullchain.pem'), fullchain + '\n', 'utf8');
     fs.writeFileSync(path.join(dir, 'cert.pem'), leaf + '\n', 'utf8');
     if (chain) fs.writeFileSync(path.join(dir, 'chain.pem'), chain + '\n', 'utf8');
     fs.writeFileSync(path.join(dir, 'key.pem'), key.toString('utf8'), 'utf8');
-    writeJsonAtomic(path.join(dir, 'metadata.json'), {
+    writeJsonAtomic(metaPath, {
+      ...prev,
       domains,
       email: String(email || ''),
       notBefore: info.notBefore ? info.notBefore.toISOString() : null,
@@ -459,7 +462,8 @@ class AcmeManager {
   async _renew(domain, { email = '', dns, onProgress = null } = {}) {
     const existing = this.get(domain);
     if (!existing) return { ok: false, error: `本地没有 ${domain} 的证书，请直接签发` };
-    return this.issue({ domains: existing.domains, email: email || existing.email, dns, onProgress });
+    // 注意：renew() 已经在 _serialized() 队列内，这里必须调内部 _issue()，不能调 this.issue()，否则会重入永久死锁！
+    return this._issue({ domains: existing.domains, email: email || existing.email, dns, onProgress });
   }
 
   /* 自动续期：把「剩余天数 ≤ days」的证书逐张重签，返回结果汇总。

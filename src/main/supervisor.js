@@ -87,9 +87,9 @@ class ReconnectSupervisor {
     };
   }
 
-  /* 排队一次重连。已经在排队就不重复排（避免 exit 事件和健康守护双触发）。 */
+  /* 排队一次重连。已经在排队或正在执行重连就不重复排（避免 exit 事件和健康守护双触发）。 */
   arm(reason = '') {
-    if (this.timer) return this.view();
+    if (this.timer || this.state === 'running') return this.view();
     if (this.hooks.canRestart && !this.hooks.canRestart()) return this.view();
     this.attempts += 1;
     const delay = reconnectDelay(this.attempts, { fastFails: this.fastFails });
