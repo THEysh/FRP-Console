@@ -658,20 +658,43 @@ class ServerSession {
   }
 
   async inspect() {
+    const MARKERS = new Set([
+      'HOSTNAME', 'OS', 'KERNEL', 'ARCH', 'UPTIME', 'SERVICE', 'UNIT_FILES',
+      'PROCESS', 'BIN', 'BIN_EXEC', 'VERSION', 'LISTEN', 'DOCKER', 'DOCKER_RESTART',
+      'CONFIG', 'UNIT_NAME', 'UNIT_ACTIVE', 'UNIT_ENABLED', 'UNIT_EXEC',
+      'CONFIG_STAMP', 'CONFIG_VERIFY', 'NGINX_PROXY', 'CONFIG_CONTENT',
+    ]);
+    /* 单次 SSH 往返拿齐系统信息、frps 服务/进程/版本/开机自启、配置文件内容与校验结果、
+     * nginx 反代标记。常见部署场景从 9~12 次串行 RTT 压到 1 次 RTT（海外机 15s+ → ~1.7s）。 */
     const script = [
-      "echo @@HOSTNAME; hostname 2>/dev/null",
+      'echo @@HOSTNAME; hostname 2>/dev/null',
       "echo @@OS; (sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '\"') || true",
-      "echo @@KERNEL; uname -r 2>/dev/null",
-      "echo @@ARCH; uname -m 2>/dev/null",
-      "echo @@UPTIME; uptime -p 2>/dev/null || uptime 2>/dev/null",
-      // head 从 2 放宽到 20：一台机器上 frpc.service / frps.service / frps@a.service 可能同时存在，
-      // 只取两行会漏掉真正要的那一个。
-      "echo @@SERVICE; systemctl list-units --type=service --all --no-legend 2>/dev/null | grep -i frp | head -n 20",
+      'echo @@KERNEL; uname -r 2>/dev/null',
+      'echo @@ARCH; uname -m 2>/dev/null',
+      'echo @@UPTIME; uptime -p 2>/dev/null || uptime 2>/dev/null',
+      'SVC=$(systemctl list-units --type=service --all --no-legend 2>/dev/null | grep -i frp | head -n 20)',
+      'echo @@SERVICE; [ -n "$SVC" ] && printf \'%s\\n\' "$SVC"',
+      "echo @@UNIT_FILES; systemctl list-unit-files 'frp*.service' --no-legend 2>/dev/null | head -n 20",
       "echo @@PROCESS; for d in /proc/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = frps ] && echo \"${d##*/} $(tr '\\0' ' ' < $d/cmdline 2>/dev/null)\"; done | head -n 4",
-      "echo @@BIN; command -v frps 2>/dev/null || true",
-      "echo @@LISTEN; ss -lntp 2>/dev/null | head -n 80",
-      "echo @@DOCKER; docker ps --format '{{.Names}}\t{{.Image}}\t{{.Status}}' 2>/dev/null | grep -i frp | head -n 2",
-      "echo @@CONFIG; for p in /etc/frp/frps.toml /etc/frp/frps.ini /usr/local/frp/frps.toml /opt/frp/frps.toml /root/frp/frps.toml /etc/frps.toml /etc/frps/frps.toml /docker/frp/frps.toml; do [ -f \"$p\" ] && { echo \"$p\"; break; }; done",
+      'BIN=$(command -v frps 2>/dev/null || true)',
+      'echo @@BIN; [ -n "$BIN" ] && echo "$BIN"',
+      'echo @@BIN_EXEC; [ -n "$BIN" ] && [ -x "$BIN" ] && echo yes || true',
+      'echo @@VERSION; [ -n "$BIN" ] && "$BIN" -v 2>/dev/null | head -n 1 || true',
+      'echo @@LISTEN; ss -lntp 2>/dev/null | head -n 80',
+      "DK=$(docker ps --format '{{.Names}}\\t{{.Image}}\\t{{.Status}}' 2>/dev/null | grep -i frp | head -n 2)",
+      'echo @@DOCKER; [ -n "$DK" ] && printf \'%s\\n\' "$DK"',
+      "echo @@DOCKER_RESTART; if [ -n \"$DK\" ]; then DKN=$(printf '%s\\n' \"$DK\" | head -n 1 | cut -f1); [ -n \"$DKN\" ] && docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' \"$DKN\" 2>/dev/null || true; fi",
+      'CFG=""; for p in /etc/frp/frps.toml /etc/frp/frps.ini /usr/local/frp/frps.toml /opt/frp/frps.toml /root/frp/frps.toml /etc/frps.toml /etc/frps/frps.toml /docker/frp/frps.toml; do [ -f "$p" ] && { CFG="$p"; break; }; done',
+      'echo @@CONFIG; [ -n "$CFG" ] && echo "$CFG"',
+      "UNIT=$(printf '%s\\n' \"$SVC\" | awk '{print $1}' | grep -Ei '^frps(@[^.]+)?\\.service$' | head -n 1)",
+      'echo @@UNIT_NAME; [ -n "$UNIT" ] && echo "$UNIT"',
+      'echo @@UNIT_ACTIVE; [ -n "$UNIT" ] && systemctl is-active -- "$UNIT" 2>/dev/null || true',
+      'echo @@UNIT_ENABLED; [ -n "$UNIT" ] && systemctl is-enabled -- "$UNIT" 2>/dev/null || true',
+      "echo @@UNIT_EXEC; [ -n \"$UNIT\" ] && systemctl cat \"$UNIT\" 2>/dev/null | grep -m1 '^ExecStart=' || true",
+      "echo @@CONFIG_STAMP; if [ -n \"$CFG\" ] && [ -f \"$CFG\" ]; then stat -c '%Y:%s' \"$CFG\" 2>/dev/null || stat -f '%m:%z' \"$CFG\" 2>/dev/null || true; fi",
+      'echo @@CONFIG_VERIFY; if [ -n "$CFG" ] && [ -f "$CFG" ] && [ -n "$BIN" ]; then OUT=$("$BIN" verify -c "$CFG" 2>&1); RC=$?; printf \'%s\\n@@VERIFY_RC:%s\\n\' "$OUT" "$RC"; fi',
+      'echo @@NGINX_PROXY; for p in /etc/nginx/conf.d/frp-console.conf /etc/nginx/sites-enabled/frp-console.conf /www/server/panel/vhost/nginx/frp-console.conf /usr/local/nginx/conf/vhost/frp-console.conf; do [ -f "$p" ] && { echo yes; break; }; done',
+      'echo @@CONFIG_CONTENT; [ -n "$CFG" ] && [ -f "$CFG" ] && head -c 262144 "$CFG" 2>/dev/null || true',
     ].join('; ');
 
     const result = await this.exec(script, 20000);
@@ -681,7 +704,7 @@ class ServerSession {
     let current = '';
     for (const line of (result.stdout || '').split(/\r?\n/)) {
       const match = /^@@(\w+)$/.exec(line.trim());
-      if (match) {
+      if (match && MARKERS.has(match[1])) {
         current = match[1];
         sections[current] = [];
         continue;
@@ -691,7 +714,8 @@ class ServerSession {
     const lines = (key) => (sections[key] || []).map((line) => line.trim()).filter(Boolean);
     const text = (key) => lines(key).join(' ').trim();
 
-    let configPath = validConfigPath(text('CONFIG'));
+    const prefetchedConfigPath = validConfigPath(text('CONFIG'));
+    let configPath = prefetchedConfigPath;
     const processLines = lines('PROCESS');
     const pids = [];
     let binaryPath = '';
@@ -710,7 +734,12 @@ class ServerSession {
       }
     }
     const processAlive = pids.length > 0;
-    let configExists = false;
+    let configExists = !!prefetchedConfigPath;
+
+    const prefetchedUnit = text('UNIT_NAME').replace(/\.service$/i, '');
+    const prefetchedActive = firstLine(lines('UNIT_ACTIVE').join('\n'));
+    const prefetchedEnabled = firstLine(lines('UNIT_ENABLED').join('\n'));
+    const prefetchedExec = firstLine(lines('UNIT_EXEC').join('\n'));
 
     /* 以前直接取第一行，机器上同时有 frpc.service 时会把它当成 frps。
      * 现在按“名字最像 frps”排序，名字看不出客户端/服务端的（比如 frp.service）
@@ -720,18 +749,27 @@ class ServerSession {
     let serviceName = '';
     let serviceSub = '';
     let unitActive = '';
+    let unitEnabled = '';
     for (const candidate of candidates) {
-      let execLine = '';
+      const hitPrefetch = prefetchedUnit && candidate.unit.replace(/\.service$/i, '') === prefetchedUnit;
+      let execLine = hitPrefetch ? prefetchedExec : '';
       if (!candidate.sure) {
-        const cat = await this.exec(`systemctl cat ${shellQuote(candidate.unit)} 2>/dev/null | grep -m1 '^ExecStart=' || true`, 8000);
-        execLine = firstLine(cat.stdout);
+        if (!execLine) {
+          const cat = await this.exec(`systemctl cat ${shellQuote(candidate.unit)} 2>/dev/null | grep -m1 '^ExecStart=' || true`, 8000);
+          execLine = firstLine(cat.stdout);
+        }
         if (/frpc/i.test(execLine) && !/frps/i.test(execLine)) continue;
         if (execLine && !/frps/i.test(execLine)) continue;
       }
       serviceName = candidate.unit;
       serviceSub = candidate.sub || '';
-      const activeResult = await this.exec(`systemctl is-active -- ${shellQuote(candidate.unit)} 2>/dev/null || true`, 8000);
-      unitActive = firstLine(activeResult.stdout) || candidate.active || '';
+      if (hitPrefetch) {
+        unitActive = prefetchedActive || candidate.active || '';
+        unitEnabled = prefetchedEnabled;
+      } else {
+        const activeResult = await this.exec(`systemctl is-active -- ${shellQuote(candidate.unit)} 2>/dev/null || true`, 8000);
+        unitActive = firstLine(activeResult.stdout) || candidate.active || '';
+      }
       if (!configPath) {
         if (!execLine) {
           const cat = await this.exec(`systemctl cat ${shellQuote(candidate.unit)} 2>/dev/null | grep -m1 '^ExecStart=' || true`, 8000);
@@ -742,16 +780,14 @@ class ServerSession {
       }
       break;
     }
-    /* systemctl list-units 不列被 mask 的单元（它们根本没被加载），于是 hasUnit 为 false，
-     * 上层就会走「裸起进程」那条路——结果是 systemd 以为服务没跑、进程却在跑，
-     * 重启机器以后又没了。这里单独把 mask 状态捞出来。 */
+    /* systemctl list-units 不列被 mask 的单元（它们根本没被加载），直接从单次脚本里的
+     * @@UNIT_FILES 捞出来，省去额外一趟 RTT。 */
     let maskedUnit = '';
     if (!serviceName) {
-      const masked = await this.exec("systemctl list-unit-files 'frp*.service' --no-legend 2>/dev/null | head -n 20", 8000);
-      maskedUnit = maskedUnitFromUnitFiles(masked.stdout);
+      maskedUnit = maskedUnitFromUnitFiles(lines('UNIT_FILES').join('\n'));
     }
     const hasUnit = !!serviceName;
-    if (configPath) {
+    if (configPath && !configExists) {
       const exists = await this.exec(`[ -f ${shellQuote(configPath)} ] && echo yes || true`, 6000);
       configExists = firstLine(exists.stdout) === 'yes';
     }
@@ -764,25 +800,29 @@ class ServerSession {
     }
     const dockerRunning = !!(docker && /up|healthy|running/i.test(docker.status) && !/unhealthy|restarting|dead/i.test(docker.status));
 
-    const installedPath = lines('BIN')[0] || binaryPath || '';
+    const binFromPath = lines('BIN')[0] || '';
+    const installedPath = binFromPath || binaryPath || '';
     const arch = normalizeArch(text('ARCH'));
 
-    /* 文件在不在：只有绝对路径才值得多跑一趟 test -x。
-     * 二进制被移走（升级半途、手工清理）时进程往往还在跑，光看 unit 会误判成"装好了"。 */
+    /* 文件在不在：如果已由单次脚本的 @@BIN_EXEC 确认过，直接复用，不再多跑一趟 test -x。 */
     let binaryExists = null;
     if (/^\//.test(installedPath)) {
-      const chk = await this.exec(`test -x ${shellQuote(installedPath)} && echo yes || echo no`, 8000);
-      binaryExists = firstLine(chk.stdout) === 'yes';
+      if (binFromPath && installedPath === binFromPath && text('BIN_EXEC') === 'yes') {
+        binaryExists = true;
+      } else {
+        const chk = await this.exec(`test -x ${shellQuote(installedPath)} && echo yes || echo no`, 8000);
+        binaryExists = firstLine(chk.stdout) === 'yes';
+      }
     }
 
     let version = '';
     let versionSource = '';
-    const direct = await this.exec('(command -v frps >/dev/null 2>&1 && frps -v 2>/dev/null) || true', 8000);
-    if (firstLine(direct.stdout)) {
-      version = firstLine(direct.stdout);
+    const prefetchedVersion = firstLine(lines('VERSION').join('\n'));
+    if (prefetchedVersion) {
+      version = prefetchedVersion;
       versionSource = 'frps -v';
     }
-    if (!version && binaryPath && binaryPath !== 'frps') {
+    if (!version && binaryPath && binaryPath !== 'frps' && binaryPath !== binFromPath) {
       const viaProcess = await this.exec(`${shellQuote(binaryPath)} -v 2>/dev/null || true`, 8000);
       if (firstLine(viaProcess.stdout)) {
         version = firstLine(viaProcess.stdout);
@@ -818,19 +858,40 @@ class ServerSession {
     const status = abnormal ? 'abnormal' : running ? 'running' : 'stopped';
     const source = processAlive ? 'process' : dockerRunning ? 'docker' : unitActive === 'active' ? 'systemd' : 'none';
 
-    /* 「现在在跑」和「重启后还会自己跑」是两件事。前者看 is-active，后者看：
-     *   systemd  → is-enabled（enabled / disabled / masked / static …）
-     *   docker   → 容器的 RestartPolicy（no 的话重启后不会起来）
-     *   裸进程    → 没有任何守护，重启即丢 */
-    let unitEnabled = '';
-    if (hasUnit) {
+    /* 「现在在跑」和「重启后还会自己跑」是两件事。优先复用单次脚本里的预取结果。 */
+    if (hasUnit && !unitEnabled && !(prefetchedUnit && serviceName.replace(/\.service$/i, '') === prefetchedUnit)) {
       const enabledResult = await this.exec(`systemctl is-enabled -- ${shellQuote(serviceName)} 2>/dev/null || true`, 8000);
       unitEnabled = firstLine(enabledResult.stdout);
     }
-    let dockerRestart = '';
-    if (docker && docker.name) {
+    let dockerRestart = firstLine(lines('DOCKER_RESTART').join('\n'));
+    if (docker && docker.name && !dockerRestart) {
       const policy = await this.exec(`docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' ${shellQuote(docker.name)} 2>/dev/null || true`, 8000);
       dockerRestart = firstLine(policy.stdout);
+    }
+
+    // 打包单次脚本已顺手拿回来的配置文件内容、指纹、校验结果与 nginx 反代状态，
+    // 供紧随其后的 loadServerSnapshot 直接复用，彻底省掉后续 3~4 次 SSH RTT。
+    if (prefetchedConfigPath && configPath === prefetchedConfigPath && configExists) {
+      const verifyLines = sections.CONFIG_VERIFY || [];
+      let verifyRc = null;
+      const verifyTextLines = [];
+      for (const vl of verifyLines) {
+        const m = /^@@VERIFY_RC:(\d+)$/.exec(vl.trim());
+        if (m) verifyRc = Number(m[1]);
+        else verifyTextLines.push(vl);
+      }
+      this._inspectCache = {
+        at: Date.now(),
+        configPath: prefetchedConfigPath,
+        configContent: (sections.CONFIG_CONTENT || []).join('\n'),
+        configStamp: text('CONFIG_STAMP'),
+        hasVerify: verifyRc !== null,
+        verifyOk: verifyRc === 0,
+        verifyMessage: verifyTextLines.join('\n').trim(),
+        nginxProxy: text('NGINX_PROXY') === 'yes',
+      };
+    } else {
+      this._inspectCache = null;
     }
     const boot = (() => {
       if (hasUnit) {
@@ -1806,9 +1867,19 @@ class ServerSession {
      * 前者报成后者会把用户引向排查错方向（1.2.60）。 */
     let serverNames = [];
     let certs = [];
+    let missingCertFiles = [];
     if (proxyConfigured) {
-      const conf = await this.exec(`cat ${shellQuote(confPath)} 2>/dev/null || true`, 8000);
-      const text = String(conf.stdout || '');
+      /* 读取配置的同时顺手校验配置里引用的每个 ssl_certificate 文件是否仍在磁盘上（0 额外 RTT），
+       * 避免证书文件已被删除时 detectNginx 依然误报「反代已就绪」。 */
+      const conf = await this.exec(
+        `cat ${shellQuote(confPath)} 2>/dev/null; echo "@@CERT_CHECK"; `
+        + `grep -oE 'ssl_certificate[[:space:]]+[^;]+;' ${shellQuote(confPath)} 2>/dev/null | sed -E 's/ssl_certificate[[:space:]]+//; s/;//' | while read -r p; do [ -n "$p" ] && [ ! -f "$p" ] && echo "MISSING $p"; done; true`,
+        8000,
+      );
+      const rawOut = String(conf.stdout || '');
+      const sepIdx = rawOut.indexOf('@@CERT_CHECK');
+      const text = sepIdx >= 0 ? rawOut.slice(0, sepIdx) : rawOut;
+      const chkText = sepIdx >= 0 ? rawOut.slice(sepIdx + '@@CERT_CHECK'.length) : '';
       for (const line of text.split('\n')) {
         const nameMatch = line.match(/^\s*server_name\s+([^;]+);/);
         if (nameMatch) {
@@ -1819,6 +1890,10 @@ class ServerSession {
         }
         const certMatch = line.match(/^\s*ssl_certificate\s+([^;]+);/);
         if (certMatch) certs.push(certMatch[1].trim());
+      }
+      for (const line of chkText.split(/\r?\n/)) {
+        const m = /^MISSING\s+(.+)$/.exec(line.trim());
+        if (m) missingCertFiles.push(m[1].trim());
       }
     }
     return {
@@ -1849,6 +1924,7 @@ class ServerSession {
       proxyConfigured,
       serverNames: Array.from(new Set(serverNames)),
       certs: Array.from(new Set(certs)),
+      missingCertFiles: Array.from(new Set(missingCertFiles)),
     };
   }
 
@@ -2012,10 +2088,10 @@ class ServerSession {
     const script = [
       'set +e',
       'for f in \\',
-      "  $(grep -rhoE 'ssl_certificate[[:space:]]+[^;]+;' /etc/nginx /www/server/panel/vhost/nginx 2>/dev/null | sed -E 's/ssl_certificate[[:space:]]+//; s/;//'), \\",
-      '  $(ls -1 /www/server/panel/vhost/cert/*/fullchain.pem 2>/dev/null), \\',
-      `  $(${prefix}ls -1 /etc/letsencrypt/live/*/fullchain.pem 2>/dev/null), \\`,
-      '  $(ls -1 /etc/nginx/ssl/*/fullchain.pem 2>/dev/null), \\',
+      "  $(grep -rhoE 'ssl_certificate[[:space:]]+[^;]+;' /etc/nginx /www/server/panel/vhost/nginx 2>/dev/null | sed -E 's/ssl_certificate[[:space:]]+//; s/;//') \\",
+      '  $(ls -1 /www/server/panel/vhost/cert/*/fullchain.pem 2>/dev/null) \\',
+      `  $(${prefix}ls -1 /etc/letsencrypt/live/*/fullchain.pem 2>/dev/null) \\`,
+      '  $(ls -1 /etc/nginx/ssl/*/fullchain.pem 2>/dev/null) \\',
       `  $(${prefix}find /var/lib/caddy/.local/share/caddy/certificates /root/.local/share/caddy/certificates -type f -name '*.crt' 2>/dev/null); do`,
       `  ${prefix}test -f "$f" || continue`,
       '  echo "@@CERT $f"',
@@ -2481,7 +2557,7 @@ class ServerSession {
   }
 
   /* 写 frp-console.conf：80/443 终止 TLS，反代给 frps 的 HTTP vhost。confDir 缺省自动探测（宝塔/标准）。 */
-  async writeNginxProxyConfig({ serverNames, certDir, frpsHttpPort = 8080, confDir, rootRedirect = '', upstreams = {} }) {
+  async writeNginxProxyConfig({ serverNames, certDir, certPath, keyPath, frpsHttpPort = 8080, confDir, rootRedirect = '', upstreams = {} }) {
     if (!this.connected) return { ok: false, error: '尚未连接服务器' };
     const sudo = await this.detectSudo();
     if (!sudo.ok) return sudo;
@@ -2496,12 +2572,11 @@ class ServerSession {
      * 人手还原时也容易挑到旧备份。 */
     await this.tidyNginxBackups(prefix).catch(() => {});
     /* 写前校验（1.2.72）：证书文件不在就别写进 nginx。
-     * 之前是先写配置再 reload，如果 certDir 里的文件缺失（上传失败、被清理），
-     * 就会留下一份「指向不存在证书」的配置——平时看不出，重启 nginx 就整站起不来。 */
-    const certFile = `${certDir}/fullchain.pem`;
-    const keyFile = `${certDir}/key.pem`;
+     * 支持直接传 certPath/keyPath 原地复用服务器已有的宝塔 / certbot 证书，不再强制上传到 /etc/nginx/ssl。 */
+    const certFile = certPath || `${certDir}/fullchain.pem`;
+    const keyFile = keyPath || `${certDir}/key.pem`;
     const existence = await this.exec(
-      `[ -f ${shellQuote(certFile)} ] && echo CERT_OK || echo CERT_MISSING; [ -f ${shellQuote(keyFile)} ] && echo KEY_OK || echo KEY_MISSING`,
+      `${prefix}test -f ${shellQuote(certFile)} && echo CERT_OK || echo CERT_MISSING; ${prefix}test -f ${shellQuote(keyFile)} && echo KEY_OK || echo KEY_MISSING`,
       10000,
     );
     const exOut = String(existence.stdout || '');

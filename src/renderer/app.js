@@ -1823,10 +1823,11 @@ function applyServerState(data, seq) {
   /* 序号过期只说明「有更新的请求在飞」，不代表这份数据是错的。但连接状态是硬事实：
    * 一旦丢弃，界面会停在与主进程相反的那一侧，且没有任何东西会主动纠正它
    * （实测：自动连接重试期间 serverSeq 被反复推高，界面会永久显示「未连接」）。 */
-  if (seq !== undefined && serverSeqStale(seq) && !!data.connected === !!S.server.connected) return false;
+  if (seq !== undefined && serverSeqStale(seq) && !!data.connected === !!S.server.connected && !!data.inspecting === !!S.server.inspecting) return false;
   S.server.loaded = true;
   const wasConnected = !!S.server.connected;
   S.server.connected = !!data.connected;
+  S.server.inspecting = !!data.inspecting;
   // 从「断开」变「已连接」（或换了服务器）时，上一次的日志读取错误不该继续挂着。
   if (S.server.connected && (!wasConnected || S.server.sessionServerId !== (data.sessionServerId || data.serverId || ''))) {
     S.server.logsError = '';
@@ -1875,20 +1876,20 @@ function applyServerState(data, seq) {
   return true;
 }
 
-async function loadServerState({ autoConnect = false } = {}) {
+async function loadServerState({ autoConnect = false, skipSecondary = false } = {}) {
   const seq = serverSeq();
   const res = await FRP.serverState();
   if (serverSeqStale(seq)) {
     /* 同 applyServerState：连接状态与界面相反时不能丢，否则界面会一直停在错误状态。 */
-    const flips = !!(res && res.ok && res.data && !!res.data.connected !== !!S.server.connected);
+    const flips = !!(res && res.ok && res.data && (!!res.data.connected !== !!S.server.connected || !!res.data.inspecting !== !!S.server.inspecting));
     if (!flips) return;
   }
   if (res && res.ok) {
     applyServerState(res.data, seq);
     if (S.view === 'server') renderServer(true);
-    if (S.server.connected) {
+    if (S.server.connected && !skipSecondary) {
       loadServerNginx(true).catch(() => {});
-    loadServerNginxHealth({ force: false }).catch(() => {});
+      loadServerNginxHealth({ force: false }).catch(() => {});
       loadServerFirewall(true).catch(() => {});
     }
     // 只在“第一次打开服务器页”时自动连；绑定变化之类的刷新不打扰已断开的会话。
@@ -2048,13 +2049,21 @@ async function runNginxSetup() {
   }
   if (res.data && res.data.certMissing) {
     toast('warn', '还差一张证书', res.data.message || '请先到「HTTPS 证书」页签发证书');
-  } else {
-    const vhostNote = res.data && res.data.vhost && res.data.vhost.changed
-      ? `（顺带给 frps 开了 vhostHTTPPort ${res.data.frpsHttpPort} 并重启）`
-      : '';
-    toast('success', '反代已配置', res.data && res.data.serverNames ? `${res.data.serverNames} → nginx 80/443 → frps ${res.data.frpsHttpPort}${vhostNote}` : 'nginx 反代已就绪');
+    const alreadyReady = !!(S.server.nginx && S.server.nginx.proxyConfigured && Array.isArray(S.server.nginx.certs) && S.server.nginx.certs.length && !(S.server.nginx.missingCertFiles || []).length);
+    if (!alreadyReady) {
+      S.server.nginx = { ...(S.server.nginx || {}), ...(res.data || {}), certMissing: true };
+    }
+    if (S.view === 'server') renderServer(true);
+    return;
   }
-  S.server.nginx = { ...(S.server.nginx || {}), ...(res.data || {}), ok: !!(res.data && res.data.ok) };
+  const vhostNote = res.data && res.data.vhost && res.data.vhost.changed
+    ? `（顺带给 frps 开了 vhostHTTPPort ${res.data.frpsHttpPort} 并重启）`
+    : '';
+  const reuseNote = res.data && res.data.reusedServerCert ? '（已自动复用服务器现有证书）' : '';
+  toast('success', '反代已配置', res.data && res.data.serverNames ? `${res.data.serverNames} → nginx 80/443 → frps ${res.data.frpsHttpPort}${vhostNote}${reuseNote}` : 'nginx 反代已就绪');
+  S.server.nginx = { ...(S.server.nginx || {}), ...(res.data || {}), certMissing: false, missingCertFiles: [], ok: !!(res.data && res.data.ok) };
+  await loadServerNginx(true);
+  loadServerNginxHealth({ force: true }).catch(() => {});
 }
 
 async function loadServerConfig(quiet = false) {
@@ -2208,7 +2217,9 @@ function frpsPane() {
           </div>
         </div>
       </div>
-      ${S.server.config ? '' : `<div class="note warn">${icon('alert')}<div>现在读不到服务器上的 frps 配置文件${S.server.configError ? `：${esc(S.server.configError)}` : ''}。为避免把空内容写回去覆盖掉原有文件，保存按钮先置灰；确认路径后点「重新读取」，或到服务器页用「从零初始化」重新生成。</div></div>`}
+      ${S.server.config ? '' : (S.server.inspecting && !S.server.info
+        ? `<div class="note"><span class="spinner-sm"></span><div>正在后台读取服务器上的 frps.toml 配置，请稍候…</div></div>`
+        : `<div class="note warn">${icon('alert')}<div>现在读不到服务器上的 frps 配置文件${S.server.configError ? `：${esc(S.server.configError)}` : ''}。为避免把空内容写回去覆盖掉原有文件，保存按钮先置灰；确认路径后点「重新读取」，或到服务器页用「从零初始化」重新生成。</div></div>`)}
       <textarea class="textarea server-config" id="server-config" spellcheck="false" placeholder="frps 配置内容">${esc(S.server.config)}</textarea>
     </div>`;
 }
@@ -2412,10 +2423,12 @@ function nginxCardMarkup() {
   const externalEnabled = !!n.externalGateway;
   const frpsHttpPort = Number(n.frpsHttpPort || (S.server.summary && S.server.summary.vhostHTTPPort) || 0);
   const certsList = Array.isArray(n.certs) ? n.certs : (n.certs ? [n.certs] : []);
-  const hasTls = certsList.length > 0;
+  const missingCertFiles = Array.isArray(n.missingCertFiles) ? n.missingCertFiles : [];
+  const hasMissingFiles = missingCertFiles.length > 0;
+  const hasTls = certsList.length > 0 && !hasMissingFiles;
   const httpsListening = !n.port443Free;
   const healthState = S.server.nginxHealth || null;
-  const healthIssue = !!(healthState && (healthState.testOk === false || Number(healthState.missingCount || 0) > 0));
+  const healthIssue = !!(hasMissingFiles || (healthState && (healthState.testOk === false || Number(healthState.missingCount || 0) > 0)));
   let statusBadge;
   let detail;
   let setupLabel = '';
@@ -2464,10 +2477,12 @@ function nginxCardMarkup() {
   }
 
   if (healthIssue && gatewayMode === 'host-nginx') {
-    statusBadge = '<span class="badge red"><span class="bdot"></span>' + (n.version ? esc(n.version) : 'nginx') + ' · 配置异常</span>';
-    detail = healthState.testOk === false
-      ? 'nginx 当前这份配置过不了 nginx -t：现在还能访问是因为旧进程还在跑，一旦 reload 或重启就会整站起不来。'
-      : '配置里有引用不存在的证书文件，reload / 重启 nginx 会失败。详见下方配置体检。';
+    statusBadge = '<span class="badge red"><span class="bdot"></span>' + (n.version ? esc(n.version) : 'nginx') + (hasMissingFiles ? ' · 证书文件已丢失' : ' · 配置异常') + '</span>';
+    detail = hasMissingFiles
+      ? `frp-console.conf 引用的证书文件已不在磁盘上（${missingCertFiles.join('、')}），请重新签发/配置反代，否则 nginx 重载或重启会失败。`
+      : (healthState && healthState.testOk === false
+        ? 'nginx 当前这份配置过不了 nginx -t：现在还能访问是因为旧进程还在跑，一旦 reload 或重启就会整站起不来。'
+        : '配置里有引用不存在的证书文件，reload / 重启 nginx 会失败。详见下方配置体检。');
   }
   const certMissing = n.certMissing;
   const namesText = Array.isArray(n.serverNames) ? n.serverNames.join('、') : String(n.serverNames || '');
@@ -2530,7 +2545,7 @@ function nginxCardMarkup() {
   } else if (gatewayMode === 'host-nginx') {
     bodyContent = `
       <div class="gw-body">
-        ${certMissing ? `<div class="note warn">${icon('alert')}<div><strong>还没有可用证书</strong><br>反代需要一张证书来终止 HTTPS。请先到「HTTPS 证书」页签发一张，再回来点「一键配置反代」。</div></div>` : ''}
+        ${certMissing && !ready ? `<div class="note warn">${icon('alert')}<div><strong>还没有可用证书</strong><br>反代需要一张证书来终止 HTTPS。请先到「HTTPS 证书」页签发一张，再回来点「一键配置反代」。</div></div>` : ''}
         ${configuredNote}
         ${ready ? `<div class="note">${icon('check')}<div><strong>反代已就绪</strong><br>${esc(namesText || '你的域名')} → nginx 80/443${frpsHttpPort ? ` → frps HTTP vhost（${esc(String(frpsHttpPort))}）` : ' → frps HTTP vhost'}。现在用 <code>https://你的域名</code> 就能访问，不带端口。</div></div>` : ''}
         <div class="gw-actions-bar">
@@ -3129,22 +3144,27 @@ function renderServer(force = false) {
   }
 
   const info = s.info || {};
+  const inspecting = !!(s.inspecting && !s.info);
   const summary = s.summary || {};
   const status = serverStatusLabel(info);
   const source = serverStatusSource(info);
-  const osText = [info.os, info.kernel ? `内核 ${info.kernel}` : '', info.hostname ? `主机 ${info.hostname}` : ''].filter(Boolean).join(' · ') || '未知系统';
+  const osText = [info.os, info.kernel ? `内核 ${info.kernel}` : '', info.hostname ? `主机 ${info.hostname}` : ''].filter(Boolean).join(' · ') || (inspecting ? '正在识别系统信息…' : '未知系统');
   const bootstrapping = !!s.installBusy;
   const frpsPresent = !!(info.frpsInstalled || info.hasUnit || info.processAlive || (info.docker && info.docker.name));
   const hasStartTarget = !!(info.hasUnit || (info.docker && info.docker.name) || (s.configPath && info.configExists !== false));
-  const canStart = !bootstrapping && frpsPresent && hasStartTarget && status.key !== 'running';
-  const canStop = !bootstrapping && frpsPresent && (status.key !== 'stopped' || info.processAlive || info.dockerRunning);
+  const canStart = !inspecting && !bootstrapping && frpsPresent && hasStartTarget && status.key !== 'running';
+  const canStop = !inspecting && !bootstrapping && frpsPresent && (status.key !== 'stopped' || info.processAlive || info.dockerRunning);
   const heroStatus = bootstrapping
     ? { key: 'abnormal', text: '正在初始化…', tone: 'amber' }
-    : (!frpsPresent ? { key: 'stopped', text: '未安装 frps', tone: 'amber' } : status);
+    : (inspecting
+      ? { key: 'unknown', text: 'SSH 已连通', tone: 'green' }
+      : (!frpsPresent ? { key: 'stopped', text: '未安装 frps', tone: 'amber' } : status));
   const heroSource = bootstrapping
     ? '正在安装并配置 frps'
-    : (!frpsPresent ? '尚未初始化' : (source || '状态来源未知'));
-  const needsBootstrap = !info.dockerRunning && ((!info.frpsInstalled && info.version === 'unknown') || !s.configPath || info.configExists === false);
+    : (inspecting
+      ? '正在后台读取 frps 状态…'
+      : (!frpsPresent ? '尚未初始化' : (source || '状态来源未知')));
+  const needsBootstrap = !inspecting && !info.dockerRunning && ((!info.frpsInstalled && info.version === 'unknown') || !s.configPath || info.configExists === false);
   /* 「正在运行」和「重启后还能自己起来」是两回事，状态卡上分开说。 */
   const boot = (() => {
     const key = info.boot || 'unknown';
@@ -3209,8 +3229,12 @@ function renderServer(force = false) {
         <div class="ss-main">
           <div class="ss-top">
             <h2>${heroStatus.text}</h2>
-            <span class="badge ${heroStatus.tone}"><span class="bdot"></span>${esc(heroSource)}</span>
-            ${info.version && info.version !== 'unknown' ? `<span class="ss-version">frps ${esc(info.version)}</span>` : `<span class="ss-version muted" title="未在 PATH、进程目录或 Docker 中找到 frps 可执行文件">${frpsPresent ? '版本未识别' : '未安装'}</span>`}
+            <span class="badge ${heroStatus.tone}">${inspecting ? '<span class="spinner-sm"></span>' : '<span class="bdot"></span>'}${esc(heroSource)}</span>
+            ${inspecting
+              ? '<span class="ss-version muted">读取版本中…</span>'
+              : (info.version && info.version !== 'unknown'
+                ? `<span class="ss-version">frps ${esc(info.version)}</span>`
+                : `<span class="ss-version muted" title="未在 PATH、进程目录或 Docker 中找到 frps 可执行文件">${frpsPresent ? '版本未识别' : '未安装'}</span>`)}
           </div>
           <p class="ss-sub">${esc(osText)} · 运行时长 ${esc(info.uptime || '—')}</p>
           <div class="ss-actions">
@@ -3219,7 +3243,7 @@ function renderServer(force = false) {
               <button class="btn" type="button" data-act="server.control" data-op="stop" ${canStop ? '' : 'disabled'}>${icon('stop')}<span>停止</span></button>
               <button class="btn" type="button" data-act="server.control" data-op="restart" ${canStop ? '' : 'disabled'}>${icon('restart')}<span>重启</span></button>
               <button class="btn ghost" type="button" data-act="server.openlogs" ${bootstrapping ? 'disabled' : ''}>${icon('terminal')}<span>frps 日志</span></button>
-            ` : `<span class="field-hint">${bootstrapping ? '正在下方卡片中执行初始化，请稍候…' : '请在下方「从零初始化 frps」卡片完成安装后启动服务'}</span>`}
+            ` : `<span class="field-hint">${bootstrapping ? '正在下方卡片中执行初始化，请稍候…' : (inspecting ? 'SSH 已就绪，正在后台读取 frps 运行状态与配置（约 1~2 秒），下方终端与反代卡片已可直接使用…' : '请在下方「从零初始化 frps」卡片完成安装后启动服务')}</span>`}
             ${summary.webPort ? `<button class="btn ghost" type="button" data-act="server.open.dashboard">${icon('external')}<span>打开面板 :${summary.webPort}</span></button>` : ''}
             <button class="btn ghost" type="button" data-act="server.guide">${icon('shield')}<span>排错指南</span></button>
             ${info.frpsInstalled ? `<button class="btn ghost danger-text" type="button" data-act="server.uninstall" ${bootstrapping ? 'disabled' : ''}>${icon('trash')}<span>卸载</span></button>` : ''}
@@ -3236,11 +3260,11 @@ function renderServer(force = false) {
         : ''}
 
       <section class="srv-metrics">
-        ${metricCard('frps 版本', info.version && info.version !== 'unknown' ? info.version : (frpsPresent ? 'unknown' : '未安装'), info.versionSource || '', !frpsPresent ? 'muted' : (info.version === 'unknown' ? 'warn' : ''))}
-        ${metricCard('bindPort', summary.bindPort || '—', summary.bindAddr || '', '')}
-        ${metricCard('Dashboard', summary.webPort ? `:${summary.webPort}` : '未启用', summary.webPort ? (summary.webUser || 'admin') : 'webServer 未配置', !summary.webPort ? 'muted' : '')}
-        ${metricCard('鉴权 Token', !frpsPresent ? '待初始化' : (summary.authEnabled ? '已设置' : '未启用'), !frpsPresent ? '初始化时自动生成' : (summary.authEnabled ? '客户端需一致' : '不校验 token'), !frpsPresent ? 'muted' : (!summary.authEnabled ? 'warn' : ''))}
-        ${metricCard('开机自启', !frpsPresent ? '待初始化' : boot.label, !frpsPresent ? '初始化时自动开启' : boot.sub, !frpsPresent ? 'muted' : boot.cls)}
+        ${metricCard('frps 版本', inspecting ? '检测中…' : (info.version && info.version !== 'unknown' ? info.version : (frpsPresent ? 'unknown' : '未安装')), inspecting ? '' : (info.versionSource || ''), inspecting || !frpsPresent ? 'muted' : (info.version === 'unknown' ? 'warn' : ''))}
+        ${metricCard('bindPort', inspecting ? '检测中…' : (summary.bindPort || '—'), summary.bindAddr || '', inspecting ? 'muted' : '')}
+        ${metricCard('Dashboard', inspecting ? '检测中…' : (summary.webPort ? `:${summary.webPort}` : '未启用'), inspecting ? '' : (summary.webPort ? (summary.webUser || 'admin') : 'webServer 未配置'), inspecting || !summary.webPort ? 'muted' : '')}
+        ${metricCard('鉴权 Token', inspecting ? '检测中…' : (!frpsPresent ? '待初始化' : (summary.authEnabled ? '已设置' : '未启用')), inspecting ? '' : (!frpsPresent ? '初始化时自动生成' : (summary.authEnabled ? '客户端需一致' : '不校验 token')), inspecting || !frpsPresent ? 'muted' : (!summary.authEnabled ? 'warn' : ''))}
+        ${metricCard('开机自启', inspecting ? '检测中…' : (!frpsPresent ? '待初始化' : boot.label), inspecting ? '' : (!frpsPresent ? '初始化时自动开启' : boot.sub), inspecting || !frpsPresent ? 'muted' : boot.cls)}
       </section>
 
       ${dashRisk ? `<div class="note ${dashRisk.cls}">${icon('alert')}<div><strong>${esc(dashRisk.title)}</strong><br>${esc(dashRisk.detail)}
@@ -5186,6 +5210,9 @@ function openCertRefsModal({ domain, certPath, keyPath, connectionId = '', refs 
         closeModal();
         if (okNote) toast('success', okTitle, okNote);
         else toast('success', okTitle);
+        S.server.nginx = null;
+        S.server.nginxReady = false;
+        S.server.nginxHealth = null;
         try { await loadServerCerts({ force: true, connectionId }); } catch { /* ignore */ }
         try { await loadCerts({ silent: true }); } catch { /* ignore */ }
         if (S.view === 'certs') renderCerts(true);
@@ -6546,6 +6573,7 @@ async function handleAction(act, dataset, btn) {
       }
       case 'server.nginx.refresh':
         await withBusy(btn, async () => {
+          if (S.certs && S.certs.server) S.certs.server.loaded = false;
           await loadServerNginx(false);
           await loadServerNginxHealth({ force: true, silent: false });
         });
@@ -7467,6 +7495,9 @@ async function handleAction(act, dataset, btn) {
           const moved = (res.data && res.data.deleted) || [];
           const trash = (res.data && res.data.trash) || '';
           toast('success', '已从服务器删除证书', `${domain || certPath}${trash ? ` · 已移入 ${trash}` : ''}`);
+          S.server.nginx = null;
+          S.server.nginxReady = false;
+          S.server.nginxHealth = null;
           try { await loadServerCerts({ force: true, connectionId }); } catch { /* ignore */ }
           if (moved.length && S.view === 'certs') renderCerts(true);
         });
@@ -8934,9 +8965,9 @@ async function boot() {
     });
 
     /* 主进程连上/断开 SSH 后主动推一条：正在主动切换或连接时跳过，避免竞态覆盖连接状态。 */
-    FRP.on('server:session-changed', () => {
+    FRP.on('server:session-changed', (payload) => {
       if (S.server.connecting || S.server.autoConnecting || S.server.switching) return;
-      loadServerState().catch(() => {});
+      loadServerState({ skipSecondary: !!(payload && payload.inspected) }).catch(() => {});
     });
     FRP.on('server:binding-changed', () => {
       if (S.server.connecting || S.server.autoConnecting || S.server.switching) return;

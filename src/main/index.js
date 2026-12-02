@@ -243,6 +243,15 @@ function invalidateCertScanCache(host = '', port = 22) {
   }
   serverCertScanByHost.delete(certScanCacheKey(host, port));
 }
+function invalidateNginxCachesForHost(host = '') {
+  const target = String(host || '').trim().toLowerCase();
+  if (!target || (lastNginxState && String(lastNginxState.serverHost || '').trim().toLowerCase() === target)) {
+    lastNginxState = null;
+  }
+  if (!target || (nginxHealthCache && String(nginxHealthCache.host || '').trim().toLowerCase() === target)) {
+    nginxHealthCache = null;
+  }
+}
 function normalizeScannedCerts(rawCerts, now = Date.now()) {
   return (rawCerts || []).map((c) => {
     const t = Date.parse(c.notAfterRaw || '');
@@ -285,9 +294,11 @@ function serverAllowPorts() {
 // SSH 会话代次：每次连接 / 断开 / 切档自增，异步返回时代次不符即丢弃，
 // 避免旧请求的返回值把新档案的页面状态覆盖掉。
 let sessionEpoch = 0;
+let serverInspecting = false;
 
 function bumpSessionEpoch() {
   sessionEpoch += 1;
+  serverInspecting = false;
   return sessionEpoch;
 }
 
@@ -4913,17 +4924,31 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       if (epoch !== sessionEpoch) return { ok: false, stale: true };
       if (!inspected.ok && !serverSession.info) return { ok: false, error: inspected.error };
     }
-    const configResult = await serverSession.readConfig();
+    /* 优先复用 inspect() 单次 SSH 往返顺手带回的配置文件、指纹、校验结果与 nginx 反代状态，
+     * 避免再多发 3~4 趟串行 SSH 往返。消费后立即清空缓存，后续手动刷新仍实时读取。 */
+    const rawCache = serverSession._inspectCache;
+    serverSession._inspectCache = null;
+    const cache = rawCache && (Date.now() - rawCache.at < 10000) && rawCache.configPath && rawCache.configPath === serverSession.configPath
+      ? rawCache
+      : null;
+
+    const configResult = cache
+      ? { ok: true, path: cache.configPath, content: cache.configContent }
+      : await serverSession.readConfig();
     if (epoch !== sessionEpoch) return { ok: false, stale: true };
     /* 读不到文件时不要把旧指纹留着：留着的话，「文件被删了」在指纹比对里永远显示成「没变化」，
      * 界面会一直停在删除前那份摘要上（真机 rm /etc/frp/frps.toml 复现过）。
      * fileStamp 与 verifyConfigFile 并发执行，省掉一次海外 SSH RTT 往返。 */
     const parsed = configResult.ok ? frpsConfig.parseConfig(configResult.content) : null;
     const [stampNow, verified] = await Promise.all([
-      serverSession.fileStamp(serverSession.configPath || configResult.path).catch(() => ''),
-      configResult.ok && parsed && parsed.ok
-        ? serverSession.verifyConfigFile(configResult.path).catch(() => ({ ok: true, skipped: true }))
-        : Promise.resolve({ ok: true, skipped: true }),
+      cache && cache.configStamp
+        ? Promise.resolve(cache.configStamp)
+        : serverSession.fileStamp(serverSession.configPath || configResult.path).catch(() => ''),
+      cache && cache.hasVerify
+        ? Promise.resolve({ ok: cache.verifyOk, message: cache.verifyMessage })
+        : (configResult.ok && parsed && parsed.ok
+          ? serverSession.verifyConfigFile(configResult.path).catch(() => ({ ok: true, skipped: true }))
+          : Promise.resolve({ ok: true, skipped: true })),
     ]);
     if (epoch !== sessionEpoch) return { ok: false, stale: true };
     serverConfigStamp = stampNow || (configResult.ok ? serverConfigStamp : '');
@@ -4965,10 +4990,9 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       if (vs > 0 && Number(settings.vhostHttpsPort) !== vs) settings = settingsModule.save({ vhostHttpsPort: vs });
     }
     /* nginx 反代状态同步：服务器上 frp-console.conf 是否存在，决定 http/https 代理的
-     * 公网地址要不要带内网端口（8080/8443）。每次连服务器 / 刷新都轻量检测一次，
-     * 用户不用再去服务器页手动点「nginx 检测」，新建代理时地址就是对的。 */
+     * 公网地址要不要带内网端口（8080/8443）。优先复用 inspect() 单次脚本预取的结果。 */
     try {
-      const proxyConfigured = await serverSession.nginxProxyConfigured();
+      const proxyConfigured = cache ? !!cache.nginxProxy : await serverSession.nginxProxyConfigured();
       // 状态是「这台服务器」的：写进对应档案，而不是全局开关。
       setProfileNginxProxy(profileForSession(serverSession).id, proxyConfigured);
     } catch { /* nginx 检测失败不影响主流程 */ }
@@ -5006,6 +5030,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     const hasProfileSecret = !!(active && settingsModule.hasServerSecret(active.id));
     return {
       connected: serverSession.connected,
+      inspecting: serverInspecting,
       host: serverSession.host,
       port: serverSession.port,
       username: serverSession.username,
@@ -5418,34 +5443,38 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       settingsModule.clearServerSecret(profile.id);
       if (connNow) settingsModule.clearConnectionSecret(connNow.id);
     }
-    emitConnectProgress('inspect', 'SSH 已连通，正在识别系统与 frps 运行状态…', 56);
-    const inspected = await serverSession.inspect();
-    if (sessionEpoch !== myEpoch) {
-      serverSession.disconnect();
-      sessionServerId = '';
-      serverConfig = { path: '', content: '', summary: null, error: '' };
-      return fail('连接期间服务器档案已变更，本次连接已取消', { stale: true, state: serverState() });
-    }
+    /* SSH 握手连通即立刻进入服务器管理页（秒进），不再把界面卡在 56% 进度条里等 frps 检测。
+     * 后台用单次 SSH RTT（~1.5s）异步拉完 frps 状态 + frps.toml + 校验，完成后主动推事件刷新卡片。 */
     sessionServerId = profile.id;
     profile.lastConnectedAt = Date.now();
     settings = settingsModule.save({ servers: serverProfiles().map((item) => (item.id === profile.id ? profile : item)), activeServerId: profile.id });
-    emitConnectProgress('config', '正在读取并校验服务器 frps.toml 配置…', 82);
-    const snap = await loadServerSnapshot({ epoch: myEpoch });
-    if (snap && snap.stale) {
-      serverSession.disconnect();
-      sessionServerId = '';
-      serverConfig = { path: '', content: '', summary: null, error: '' };
-      return fail('连接期间服务器档案已变更，本次连接已取消', { stale: true, state: serverState() });
-    }
-    emitConnectProgress('done', '状态读取完成', 100);
+    serverConfig = { path: '', content: '', summary: null, error: '' };
+    serverSession.info = null;
+    serverSession.configPath = '';
+    serverInspecting = true;
+    emitConnectProgress('done', 'SSH 已连通', 100);
     send('server:session-changed', { connected: true, host: serverSession.host || host });
-    /* 续期多半发生在「没连服务器」的时候，连上来的第一时间把落后的证书补部署。
-     * 不阻塞这次连接的结果：部署失败只发通知，界面照常可用。 */
-    redeployStaleCerts().catch(() => {});
+
+    (async () => {
+      try {
+        const snap = await loadServerSnapshot({ inspect: true, epoch: myEpoch });
+        if (sessionEpoch !== myEpoch || (snap && snap.stale)) return;
+        serverInspecting = false;
+        send('server:session-changed', { connected: true, host: serverSession.host || host, inspected: true });
+        /* 续期多半发生在「没连服务器」的时候，连上来的第一时间把落后的证书补部署。 */
+        redeployStaleCerts().catch(() => {});
+      } catch {
+        if (sessionEpoch === myEpoch) {
+          serverInspecting = false;
+          send('server:session-changed', { connected: true, host: serverSession.host || host, inspected: true });
+        }
+      }
+    })();
+
     return ok({
       ...serverState(),
       repointed: hostChanged,
-      inspectError: inspected.ok ? '' : inspected.error,
+      inspectError: '',
     });
   });
 
@@ -5661,20 +5690,61 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       }
       const certs = acmeManager.list().filter((c) => c.exists);
       const sessionHost = String(serverSession.host || '').toLowerCase();
-      // 优先选择域名归属当前服务器的证书，找不到再回退第一张有效证书
-      const cert = certs.find((c) => {
+      // ① 优先选择本机库里归属当前服务器的证书
+      let cert = certs.find((c) => {
         const owners = domainOwners(c.domain);
         return owners.some((o) => String(o.serverAddr || '').toLowerCase() === sessionHost);
-      }) || certs[0] || null;
+      }) || null;
+
+      // ② 本机库没有归属这台服务器的证书时，直接认服务器本地已有的有效证书（宝塔 / certbot / /etc/nginx/ssl），
+      // 避免服务器明明有宝塔证书却误报「还没有可用证书」逼用户重复签发。
+      if (!cert) {
+        const scanned = await serverSession.scanCertificates().catch(() => ({ ok: false, certs: [] }));
+        const remoteValid = normalizeScannedCerts((scanned && scanned.ok && scanned.certs) || [])
+          .filter((c) => c.certPath && c.keyPath && c.source !== 'caddy' && (c.daysLeft === null || c.daysLeft > 0));
+        if (remoteValid.length) {
+          const connNow = connectionById((settings && settings.activeConnectionId) || '') || null;
+          const activeProxies = (((connNow && connectionModel(connNow)) || model || {}).proxies) || [];
+          const wantedDomains = new Set(
+            activeProxies.flatMap((p) => (Array.isArray(p && p.customDomains) ? p.customDomains : []))
+              .map((d) => String(d || '').trim().toLowerCase())
+              .filter(Boolean),
+          );
+          const pickNames = (c) => Array.from(new Set([c.domain, ...(c.altNames || [])].map((d) => String(d || '').trim().toLowerCase()).filter(Boolean)));
+          const matchedRemote = remoteValid.find((c) => {
+            const names = pickNames(c);
+            for (const wd of wantedDomains) {
+              if (names.some((n) => coversDomain(n, wd))) return true;
+            }
+            return false;
+          }) || remoteValid[0];
+          const domains = pickNames(matchedRemote);
+          if (domains.length) {
+            cert = {
+              domain: domains[0],
+              domains,
+              crtPath: matchedRemote.certPath,
+              keyPath: matchedRemote.keyPath,
+              notAfter: matchedRemote.notAfterText || '',
+              remoteOnly: true,
+              source: matchedRemote.source || 'nginx',
+            };
+          }
+        }
+      }
+
+      // ③ 兜底回退本机库第一张有效证书
+      if (!cert) cert = certs[0] || null;
+
       if (!cert) {
         return ok({
           installed: detect.installed,
           running: detect.running,
           certMissing: true,
-          message: 'nginx 已就绪，但还没有可用的证书。请先到「HTTPS 证书」页签发一张，再回来配置反代。',
+          message: 'nginx 已就绪，但本机和服务器均未找到可用的证书。请先到「HTTPS 证书」页签发一张，再回来配置反代。',
         });
       }
-      const sync = await syncCertToServerNginx(cert);
+      const sync = await syncCertToServerNginx(cert, cert.remoteOnly ? { force: true } : {});
       return ok({ installed: detect.installed, running: detect.running, ...sync });
     } catch (e) {
       return fail(String((e && e.message) || e));
@@ -6753,19 +6823,39 @@ function domainOwners(domain) {
     }
     const frpsHttpPort = (vhost.ok && Number(vhost.port)) || 8080;
     if (epoch !== sessionEpoch) return { ok: false, stale: true, error: '部署期间切换了服务器，已中止' };
-    const upload = await serverSession.uploadCertToNginx(cert.domain, { certPath: cert.crtPath, keyPath: cert.keyPath });
-    if (epoch !== sessionEpoch) return { ok: false, stale: true, error: '部署期间切换了服务器，已中止' };
-    if (!upload.ok) { acmeManager.markNginx(cert.domain, upload, serverHost); return upload; }
+    let certDir = '';
+    let remoteCertPath = '';
+    let remoteKeyPath = '';
+    if (cert.remoteOnly) {
+      remoteCertPath = String(cert.crtPath || '').trim();
+      remoteKeyPath = String(cert.keyPath || '').trim();
+      certDir = path.posix.dirname(remoteCertPath);
+    } else {
+      const upload = await serverSession.uploadCertToNginx(cert.domain, { certPath: cert.crtPath, keyPath: cert.keyPath });
+      if (epoch !== sessionEpoch) return { ok: false, stale: true, error: '部署期间切换了服务器，已中止' };
+      if (!upload.ok) { acmeManager.markNginx(cert.domain, upload, serverHost); return upload; }
+      certDir = upload.dir;
+    }
     const serverNames = serverSession.nginxServerName(cert.domains);
     const rootRedirect = nginxRootRedirectFor(serverNames);
     const upstreams = {};
     for (const d of certDomains) upstreams[d] = connectionsModule.upstreamPortForDomain(upstreamProxies, d, frpsHttpPort) || frpsHttpPort;
-    const write = await serverSession.writeNginxProxyConfig({ serverNames, certDir: upload.dir, frpsHttpPort, rootRedirect, upstreams });
+    const write = await serverSession.writeNginxProxyConfig({
+      serverNames,
+      certDir,
+      certPath: remoteCertPath || undefined,
+      keyPath: remoteKeyPath || undefined,
+      frpsHttpPort,
+      rootRedirect,
+      upstreams,
+    });
     if (epoch !== sessionEpoch) return { ok: false, stale: true, error: '部署期间切换了服务器，已中止' };
-    if (!write.ok) { acmeManager.markNginx(cert.domain, write, serverHost); return write; }
+    if (!write.ok) { if (!cert.remoteOnly) acmeManager.markNginx(cert.domain, write, serverHost); return write; }
     const reload = await serverSession.reloadNginx();
     if (epoch !== sessionEpoch) return { ok: false, stale: true, error: '部署期间切换了服务器，已中止' };
-    if (!reload.ok) { acmeManager.markNginx(cert.domain, reload, serverHost); return reload; }
+    if (!reload.ok) { if (!cert.remoteOnly) acmeManager.markNginx(cert.domain, reload, serverHost); return reload; }
+    invalidateNginxCachesForHost(serverHost);
+    invalidateCertScanCache(serverHost, serverSession.port);
     // 反代配置写成功并 reload 后，公网入口就是 nginx 443，代理地址不再带端口。
     setProfileNginxProxy(profileForSession(serverSession).id, true);
     /* 域名没有 http/https 代理时，nginx 反代到 frps 的 vhost 端口只会得到 404：
@@ -6778,7 +6868,8 @@ function domainOwners(domain) {
     const r = {
       ok: true,
       serverNames,
-      certDir: upload.dir,
+      certDir,
+      reusedServerCert: !!cert.remoteOnly,
       frpsHttpPort,
       vhost,
       notAfter: cert.notAfter || '',
@@ -6786,7 +6877,7 @@ function domainOwners(domain) {
       wrongServer: !!(owner && owner.serverAddr && owner.serverAddr !== serverHost),
       ...(warning ? { warning } : {}),
     };
-    acmeManager.markNginx(cert.domain, r, serverHost);
+    if (!cert.remoteOnly) acmeManager.markNginx(cert.domain, r, serverHost);
     return r;
   }
 
@@ -7176,8 +7267,9 @@ function domainOwners(domain) {
           if (res.blocked) return fail(res.error, { blocked: true, references: res.references || [], sites: res.sites || [] });
           return fail(res.error);
         }
-        /* 删完让下一次扫描重新读盘，别拿缓存里的旧列表糊弄用户。 */
+        /* 删完让下一次扫描重新读盘，并同步清空该主机的 nginx 状态/体检缓存，避免服务器页继续展示旧状态。 */
         invalidateCertScanCache(meta.host, meta.port);
+        invalidateNginxCachesForHost(meta.host);
         pushState();
         return ok(res);
       });
@@ -7198,6 +7290,7 @@ function domainOwners(domain) {
         });
         if (!res.ok) return fail(res.error, res.changed ? { changed: res.changed } : {});
         invalidateCertScanCache(meta.host, meta.port);
+        invalidateNginxCachesForHost(meta.host);
         pushState();
         return ok(res);
       });
@@ -7214,6 +7307,7 @@ function domainOwners(domain) {
         const res = await sess.disableNginxSites({ files });
         if (!res.ok) return fail(res.error);
         invalidateCertScanCache(meta.host, meta.port);
+        invalidateNginxCachesForHost(meta.host);
         pushState();
         return ok(res);
       });

@@ -13,6 +13,7 @@ const config = require('../../src/main/config');
 const { FrpcManager } = require('../../src/main/frpc');
 const { ReconnectSupervisor } = require('../../src/main/supervisor');
 const { CloudflareDns } = require('../../src/main/dns');
+const { ServerSession } = require('../../src/main/ssh');
 
 test('P0-1: AcmeManager.renew() 不会因串行锁重入而永久死锁', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'frp-acme-renew-'));
@@ -204,4 +205,117 @@ test('P1-6: CloudflareDns.setARecord() 保留 *. 通配符前缀而非落到裸�
   } finally {
     https.request = origRequest;
   }
+});
+
+test('ServerSession.inspect() 标准 systemd 部署仅需 1 次 SSH RTT 并填充配置缓存', async () => {
+  const session = new ServerSession();
+  session.connected = true;
+  let execCalls = 0;
+  session.exec = async () => {
+    execCalls += 1;
+    return {
+      ok: true,
+      code: 0,
+      stderr: '',
+      stdout: [
+        '@@HOSTNAME', 'jp-vps',
+        '@@OS', 'Ubuntu 24.04 LTS',
+        '@@KERNEL', '6.8.0',
+        '@@ARCH', 'x86_64',
+        '@@UPTIME', 'up 3 days',
+        '@@SERVICE', 'frps.service loaded active running frps server',
+        '@@UNIT_FILES', 'frps.service enabled',
+        '@@PROCESS', '1234 /usr/local/bin/frps -c /etc/frp/frps.toml',
+        '@@BIN', '/usr/local/bin/frps',
+        '@@BIN_EXEC', 'yes',
+        '@@VERSION', '0.61.0',
+        '@@LISTEN', 'LISTEN 0 4096 *:7000 *:* users:(("frps",pid=1234,fd=6))',
+        '@@DOCKER', '',
+        '@@DOCKER_RESTART', '',
+        '@@CONFIG', '/etc/frp/frps.toml',
+        '@@UNIT_NAME', 'frps.service',
+        '@@UNIT_ACTIVE', 'active',
+        '@@UNIT_ENABLED', 'enabled',
+        '@@UNIT_EXEC', 'ExecStart=/usr/local/bin/frps -c /etc/frp/frps.toml',
+        '@@CONFIG_STAMP', '1733000000:128',
+        '@@CONFIG_VERIFY', 'frps: the configuration file /etc/frp/frps.toml syntax is ok',
+        '@@VERIFY_RC:0',
+        '@@NGINX_PROXY', 'yes',
+        '@@CONFIG_CONTENT', 'bindPort = 7000', 'auth.token = "abc123"',
+      ].join('\n'),
+    };
+  };
+  const res = await session.inspect();
+  assert.equal(res.ok, true);
+  assert.equal(execCalls, 1, '标准部署应只发起 1 次 SSH exec');
+  assert.equal(res.info.status, 'running');
+  assert.equal(res.info.version, '0.61.0');
+  assert.equal(res.info.boot, 'enabled');
+  assert.equal(res.info.configPath, '/etc/frp/frps.toml');
+  assert.equal(res.info.configExists, true);
+  assert.equal(res.info.binaryExists, true);
+  assert.ok(session._inspectCache, '应写入 _inspectCache 供 loadServerSnapshot 零 RTT 复用');
+  assert.equal(session._inspectCache.configContent, 'bindPort = 7000\nauth.token = "abc123"');
+  assert.equal(session._inspectCache.configStamp, '1733000000:128');
+  assert.equal(session._inspectCache.verifyOk, true);
+  assert.equal(session._inspectCache.nginxProxy, true);
+});
+
+test('ServerSession.scanCertificates() 脚本不含非法逗号，单证服务器不会被吞掉', async () => {
+  const session = new ServerSession();
+  session.connected = true;
+  session.detectSudo = async () => ({ ok: true, prefix: '' });
+  let capturedScript = '';
+  session.exec = async (script) => {
+    capturedScript = script;
+    return {
+      ok: true,
+      code: 0,
+      stderr: '',
+      stdout: [
+        '@@CERT /etc/nginx/ssl/wildcard.theysh.cn/fullchain.pem',
+        'subject=CN = *.theysh.cn',
+        'issuer=C = US, O = Let\'s Encrypt, CN = R10',
+        'notAfter=Feb 28 00:00:00 2027 GMT',
+        '@@KEY /etc/nginx/ssl/wildcard.theysh.cn/key.pem',
+        '@@END',
+        '@@DONE',
+      ].join('\n'),
+    };
+  };
+  const res = await session.scanCertificates();
+  assert.equal(res.ok, true);
+  assert.equal(res.certs.length, 1);
+  assert.equal(res.certs[0].domain, '*.theysh.cn');
+  assert.doesNotMatch(capturedScript, /\$\([^)]+\),/, 'for f in 列表里不能出现紧贴 $(...) 的逗号');
+});
+
+test('ServerSession.detectNginx() 识别已被删除的 ssl_certificate 文件并返回 missingCertFiles', async () => {
+  const session = new ServerSession();
+  session.connected = true;
+  session.detectNginxBinary = async () => '/usr/sbin/nginx';
+  session.detectNginxConfDir = async () => ({ dir: '/etc/nginx/conf.d', managedBy: '' });
+  session.exec = async (cmd) => {
+    if (cmd.includes('-v')) return { ok: true, stdout: '', stderr: 'nginx version: nginx/1.22.1' };
+    if (cmd.includes('ss -lntp')) return { ok: true, stdout: 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=100,fd=6))\nLISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=100,fd=7))' };
+    if (cmd.includes('command -v caddy')) return { ok: true, stdout: '' };
+    if (cmd.includes('[ -f') && cmd.includes('frp-console.conf')) return { ok: true, stdout: 'yes' };
+    if (cmd.includes('@@CERT_CHECK')) {
+      return {
+        ok: true,
+        stdout: [
+          'server {',
+          '  server_name finder.theysh.cn;',
+          '  ssl_certificate /etc/nginx/ssl/finder.theysh.cn/fullchain.pem;',
+          '}',
+          '@@CERT_CHECK',
+          'MISSING /etc/nginx/ssl/finder.theysh.cn/fullchain.pem',
+        ].join('\n'),
+      };
+    }
+    return { ok: true, stdout: '' };
+  };
+  const det = await session.detectNginx();
+  assert.equal(det.proxyConfigured, true);
+  assert.deepEqual(det.missingCertFiles, ['/etc/nginx/ssl/finder.theysh.cn/fullchain.pem']);
 });
