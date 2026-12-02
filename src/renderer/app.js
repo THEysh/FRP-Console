@@ -2003,6 +2003,7 @@ async function loadServerNginxHealth({ force = false, silent = true } = {}) {
   const epoch = S.server.epoch;
   const sid = S.server.sessionServerId;
   S.server.nginxHealthBusy = true;
+  if (!silent && S.view === 'server') renderServer(true);
   try {
     const res = await FRP.serverNginxHealth({ force });
     if (S.server.epoch !== epoch || S.server.sessionServerId !== sid || !S.server.connected) return;
@@ -2374,21 +2375,39 @@ function nginxHealthMarkup() {
   const testLine = testBad
     ? `<div class="mono" style="margin-top:6px;white-space:pre-wrap">${esc(h.testText || 'nginx -t 失败')}</div>`
     : '';
+  const foreignByFile = new Map();
+  for (const m of foreign) {
+    const file = (m.files || [])[0] || '';
+    const key = file || m.path;
+    if (!foreignByFile.has(key)) {
+      foreignByFile.set(key, { file, paths: [], sites: new Set() });
+    }
+    const g = foreignByFile.get(key);
+    g.paths.push(m.path);
+    for (const s of (m.sites || [])) if (s) g.sites.add(s);
+  }
+  const oursListHtml = ours.slice(0, 8).map((m) => {
+    const sites = (m.sites || []).filter(Boolean).join('、');
+    return `<li><code>${esc(m.path)}</code>${sites ? `（站点 ${esc(sites)}）` : ''}</li>`;
+  }).join('');
+  const foreignListHtml = Array.from(foreignByFile.values()).slice(0, 8).map((g) => {
+    const sites = Array.from(g.sites).join('、');
+    const pathsAttr = g.paths.join('|');
+    const firstPath = g.paths[0] || '';
+    const pathsHtml = g.paths.map((p) => `<code>${esc(p)}</code>`).join('、');
+    return `<li>${pathsHtml}${sites ? `（站点 ${esc(sites)}）` : ''} · 其它站点配置${g.file ? `<div class="field-hint mono" style="margin:2px 0 0">${esc(g.file)}</div>` : ''}`
+      + (g.file
+        ? `<div class="page-actions" style="margin:6px 0 2px">
+             <button class="btn tiny" type="button" data-act="server.nginx.view" data-file="${esc(g.file)}" data-path="${esc(firstPath)}">查看这段配置</button>
+             <button class="btn tiny primary" type="button" data-act="server.nginx.disablesite" data-file="${esc(g.file)}" data-sites="${esc(sites)}">停用该站点配置</button>
+             <button class="btn tiny" type="button" data-act="server.nginx.commentref" data-file="${esc(g.file)}" data-path="${esc(firstPath)}" data-paths="${esc(pathsAttr)}">关闭该站点 HTTPS</button>
+           </div>
+           ${confViewFor(g.file) ? confViewMarkup(confViewFor(g.file)) : ''}`
+        : '')
+      + '</li>';
+  }).join('');
   const listHtml = missing.length
-    ? `<ul style="margin:8px 0 0;padding-left:18px">${missing.slice(0, 8).map((m) => {
-      const sites = (m.sites || []).filter(Boolean).join('、');
-      const file = (m.files || [])[0] || '';
-      const isForeign = !m.ours && file;
-      return `<li><code>${esc(m.path)}</code>${sites ? `（站点 ${esc(sites)}）` : ''}${m.ours ? '' : ' · 其它站点配置'}`
-        + (isForeign
-          ? `<div class="page-actions" style="margin:6px 0 2px">
-               <button class="btn tiny" type="button" data-act="server.nginx.view" data-file="${esc(file)}" data-path="${esc(m.path)}">查看这段配置</button>
-               <button class="btn tiny" type="button" data-act="server.nginx.commentref" data-file="${esc(file)}" data-path="${esc(m.path)}">注释掉这条引用</button>
-             </div>
-             ${confViewFor(file) ? confViewMarkup(confViewFor(file)) : ''}`
-          : '')
-        + '</li>';
-    }).join('')}${missing.length > 8 ? `<li>…还有 ${missing.length - 8} 处</li>` : ''}</ul>`
+    ? `<ul style="margin:8px 0 0;padding-left:18px">${oursListHtml}${foreignListHtml}${missing.length > 16 ? `<li>…还有更多引用</li>` : ''}</ul>`
     : '';
   const tone = testBad || ours.length ? 'error' : 'warn';
   const title = testBad
@@ -2406,9 +2425,9 @@ function nginxHealthMarkup() {
       ${testLine}
       ${listHtml}
       ${benignNote}
-      ${foreign.length ? `<div class="field-hint" style="margin-top:8px">其中 ${foreign.length} 处属于其它站点配置（宝塔/系统站点），不会自动改动；需要你到证书页用「换成别的证书」处理，或自行编辑那些配置文件。</div>` : ''}
+      ${foreign.length ? `<div class="field-hint" style="margin-top:8px">其中 ${foreign.length} 处属于其它站点配置（宝塔/系统站点）：若该站点已废弃，直接点上方「停用该站点配置」即可恢复 <code>nginx -t</code>（自动改名备份，随时可恢复）；若仍需保留 80 访问，点「关闭该站点 HTTPS」。</div>` : ''}
       <div class="page-actions" style="margin-top:10px">
-        <button class="btn small" type="button" data-act="server.nginx.health">${icon('reload')}<span>重新体检</span></button>
+        <button class="btn small" type="button" data-act="server.nginx.health" ${S.server.nginxHealthBusy ? 'disabled' : ''}>${S.server.nginxHealthBusy ? '<span class="spinner-sm"></span>' : icon('reload')}<span>${S.server.nginxHealthBusy ? '体检中…' : '重新体检'}</span></button>
         ${ours.length
           ? `<button class="btn small primary" type="button" data-act="server.nginx.repair" ${S.server.nginxRepairBusy ? 'disabled' : ''}>${S.server.nginxRepairBusy ? '<span class="spinner-sm"></span>' : icon('check')}<span>${S.server.nginxRepairBusy ? '修复中…' : `修复我们自己的配置（${ours.length} 处）`}</span></button>`
           : ''}
@@ -2535,11 +2554,16 @@ function nginxCardMarkup() {
         <div class="field-hint">提示：若服务器在国内未备案（80/443 被拦截），无需安装网关，直接在「代理映射」选 HTTPS + <code>https2http</code> 走独立端口即可。</div>
       </div>`;
   } else if (gatewayMode === 'managed-caddy') {
+    const serverIp = String(S.server.host || '').trim();
+    const dnsGuide = serverIp
+      ? `将域名 A 记录指向当前服务器 IP（<code>${esc(serverIp)}</code>）后，即可直接点下方「+ 新增 HTTPS 代理」自动申请证书。`
+      : '将域名 A 记录指向当前服务器 IP 后，即可直接点下方「+ 新增 HTTPS 代理」自动申请证书。';
     bodyContent = `
       <div class="gw-body">
-        <div class="note">${icon('check')}<div><strong>Caddy 自动 HTTPS 托管中</strong><br>${caddyDomains.length ? `${esc(caddyDomains.join('、'))} → Caddy 80/443 → frps（<code>${esc(upstreamAddr)}</code>）` : '尚未同步任何域名代理。在「代理映射」新增带域名的代理后会自动同步到 Caddy 并申请证书。'}<br><span class="field-hint">${S.server.nginxBusy && S.server.caddySyncStatus ? esc(S.server.caddySyncStatus) : '可在「HTTPS 证书」页查看 Caddy 签出的证书到期时间或安全移除托管域名。'}</span></div></div>
+        <div class="note">${icon('check')}<div><strong>Caddy 自动 HTTPS 托管中</strong><br>${caddyDomains.length ? `${esc(caddyDomains.join('、'))} → Caddy 80/443 → frps（<code>${esc(upstreamAddr)}</code>）` : 'Caddy 已配置就绪，尚未同步域名代理。'}<br><span class="field-hint">${S.server.nginxBusy && S.server.caddySyncStatus ? esc(S.server.caddySyncStatus) : dnsGuide}</span></div></div>
         <div class="gw-actions-bar">
-          <button class="btn primary" type="button" data-act="server.caddy.sync" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('reload')}<span>${S.server.nginxBusy ? (S.server.caddySyncStatus || '同步中…') : '同步当前代理域名'}</span></button>
+          <button class="btn primary" type="button" data-act="server.caddy.add-https">${icon('plus')}<span>新增 HTTPS 代理</span></button>
+          <button class="btn" type="button" data-act="server.caddy.sync" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('reload')}<span>${S.server.nginxBusy ? (S.server.caddySyncStatus || '同步中…') : '同步当前代理域名'}</span></button>
           <button class="btn" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>查看证书状态</span></button>
         </div>
       </div>`;
@@ -2572,6 +2596,7 @@ function nginxCardMarkup() {
       </div>`;
   }
 
+  const nginxRefreshing = !!(n.loading || S.server.nginxHealthBusy);
   return `
     <section class="card">
       <div class="card-head">
@@ -2581,7 +2606,7 @@ function nginxCardMarkup() {
           <p>${esc(detail)}</p>
         </div>
         <div class="page-actions">
-          <button class="btn" type="button" data-act="server.nginx.refresh">${icon('reload')}<span>重新检测</span></button>
+          <button class="btn" type="button" data-act="server.nginx.refresh" ${nginxRefreshing ? 'disabled' : ''}>${nginxRefreshing ? '<span class="spinner-sm"></span>' : icon('reload')}<span>${nginxRefreshing ? '检测中…' : '重新检测'}</span></button>
         </div>
       </div>
       ${bodyContent}
@@ -2656,7 +2681,7 @@ function firewallCardMarkup() {
       return `<button class="btn tiny" type="button" data-act="server.firewall.openone" data-port="${r.port}" data-proto="${esc(r.proto)}" ${busy}>放行</button>`;
     }
     if (r.action === 'cloud') return `<button class="btn tiny" type="button" data-act="server.ports.copy">复制规则</button>`;
-    if (r.action === 'service') return `<button class="btn tiny" type="button" data-act="server.firewall.refresh">重新检测</button>`;
+    if (r.action === 'service') return `<button class="btn tiny" type="button" data-act="server.firewall.refresh" ${f.loading ? 'disabled' : ''}>${f.loading ? '检测中…' : '重新检测'}</button>`;
     return '';
   };
   const GROUP_LABEL = { frps: 'frps 端口', proxy: '代理映射端口', system: '系统端口（SSH / nginx）' };
@@ -2707,6 +2732,7 @@ function firewallCardMarkup() {
         <div><b>${esc(conclusion.text)}</b>${conclusion.total ? `（共 ${conclusion.total} 个端口，${conclusion.ok} 个正常）` : ''}</div>
       </div>` : '';
 
+  const fwRefreshing = !!f.loading;
   return `
     <section class="card">
       <div class="card-head">
@@ -2714,7 +2740,7 @@ function firewallCardMarkup() {
         <div class="grow"><h3>${title}（${managerLabel}）</h3><p>${esc(f.statusText || '')}</p></div>
         <div class="page-actions">
           ${statusBadge}
-          <button class="btn" type="button" data-act="server.firewall.refresh">${icon('reload')}<span>重新检测</span></button>
+          <button class="btn" type="button" data-act="server.firewall.refresh" ${fwRefreshing ? 'disabled' : ''}>${fwRefreshing ? '<span class="spinner-sm"></span>' : icon('reload')}<span>${fwRefreshing ? '检测中…' : '重新检测'}</span></button>
           ${mainBtn}
         </div>
       </div>
@@ -3154,6 +3180,10 @@ function renderServer(force = false) {
     }
   }
 
+  const viewEl = $('#view');
+  const prevViewScroll = viewEl ? viewEl.scrollTop : 0;
+  const prevDetailEl = viewEl ? viewEl.querySelector('.srv-detail') : null;
+  const prevDetailScroll = prevDetailEl ? prevDetailEl.scrollTop : 0;
   const info = s.info || {};
   const inspecting = !!(s.inspecting && !s.info);
   const summary = s.summary || {};
@@ -3326,6 +3356,10 @@ function renderServer(force = false) {
   renderServerLogs();
   // 终端会话跨重渲染存活：DOM 被 innerHTML 换掉后把 xterm 搬回新容器。
   remountShellTerm();
+  // 恢复滚动位置（用 instant 绕开 #view 的 scroll-behavior: smooth，彻底消除重绘时的滚轮跳动）。
+  if (viewEl && prevViewScroll > 0) viewEl.scrollTo({ top: prevViewScroll, behavior: 'instant' });
+  const nextDetailEl = viewEl ? viewEl.querySelector('.srv-detail') : null;
+  if (nextDetailEl && prevDetailScroll > 0) nextDetailEl.scrollTo({ top: prevDetailScroll, behavior: 'instant' });
   /* 连接表单里的「这台机器已有档案」提示要在渲染后立刻反映当前预填地址。 */
   updateConnectHostNote();
   if (s.connected && !s.logs && !s.logsLoading) {
@@ -3414,7 +3448,7 @@ function bootstrapCardMarkup(info, s) {
         </div>
         <p class="bc-sub">${esc(reasons.join(' · ') || '服务器尚未完成 frps 初始化')}。默认使用 7000（连接端口）与 4096（面板端口），部署前可自由修改，不需要登录服务器手动安装。</p>
         <ul class="bc-steps">
-          <li>上传内置 frps 0.61.0（按服务器架构自动选择 amd64 / arm64）</li>
+          <li>获取 frps 0.61.0（按服务器架构自动选择 amd64 / arm64；海外服务器直连下载约 1~2 秒，否则本机压缩上传）</li>
           <li>写入配置并执行 <code>frps verify</code> 校验，原文件自动备份</li>
           <li>注册 <code>frps.service</code>、设置开机自启并启动，同时自动放行所选端口防火墙</li>
           <li>检查进程、版本与监听端口，完成后自动刷新状态</li>
@@ -3443,7 +3477,7 @@ function bootstrapCardMarkup(info, s) {
         <div class="bc-actions">
           <button class="btn primary" type="button" data-act="server.bootstrap" ${s.installBusy ? 'disabled' : ''}>${icon('download')}<span>${s.installBusy ? '正在初始化…' : '一键初始化并启动'}</span></button>
           ${s.installBusy ? `<button class="btn ghost" type="button" data-act="server.bootstrap.cancel">${icon('x')}<span>取消</span></button>` : ''}
-          <span class="field-hint">需要 root 或免密 sudo；上传约 18 MB，首次可能需要几十秒。</span>
+          <span class="field-hint">需要 root 或免密 sudo；优先服务器直连下载并校验 SHA-256，不可达时自动压缩上传（约 6.5 MB）。</span>
         </div>
       </div>
     </section>`;
@@ -5447,12 +5481,18 @@ function certOverviewHtml() {
  *   ① Cloudflare 里的记录（可增可删）  ② 四个 DNS 来源的实际解析结果
  *   ③ 一句话结论（已解析 / 公共 DNS 有了但本机还没有 / 记录不存在 / 橙云代理）
  * 数据源与「检测」按钮完全一致（都是 FRP.dnsInspect），不会再出现两边打架。 */
-function openDnsPanel(nameOrDomain) {
+function openDnsPanel(nameOrDomain, { onReturn = null } = {}) {
   const fallback = (S.certs.list && S.certs.list[0] && S.certs.list[0].domain) || '';
   const name = String(nameOrDomain || fallback || '').trim().toLowerCase();
   if (!name) { toast('warn', '还没有域名', '先在下面签发一张证书，或填一个域名再查'); return; }
-  S.dns = { name, loading: true, data: null, error: '', busy: false, addError: '' };
-  openModal(dnsPanelMarkup());
+  S.dns = { name, loading: true, data: null, error: '', busy: false, addError: '', onReturn: typeof onReturn === 'function' ? onReturn : null };
+  openModal(dnsPanelMarkup(), {
+    onClose: () => {
+      const ret = S.dns && S.dns.onReturn;
+      if (S.dns) S.dns.onReturn = null;
+      if (typeof ret === 'function') ret();
+    },
+  });
   loadDnsPanel();
 }
 
@@ -5481,7 +5521,14 @@ function renderDnsPanel() {
   const root = $('#modal-root');
   if (!root || !root.classList.contains('open')) return;
   if (!root.querySelector('.dns-panel')) return;
-  openModal(dnsPanelMarkup());
+  openModal(dnsPanelMarkup(), {
+    silentReplace: true,
+    onClose: () => {
+      const ret = S.dns && S.dns.onReturn;
+      if (S.dns) S.dns.onReturn = null;
+      if (typeof ret === 'function') ret();
+    },
+  });
 }
 
 function dnsSourceRow(s) {
@@ -5766,7 +5813,7 @@ function domainWizardHtml() {
               : ''}
             ${dns && !dnsOk
               ? `<div class="dw-inline-form">
-                  <button class="btn small" type="button" data-act="dw.set-a" ${hasToken ? '' : 'disabled'} title="${hasToken ? '' : '需要先配置 Cloudflare token'}">${icon('globe')}<span>${w.setA ? '处理中…' : '一键建解析'}</span></button>
+                  <button class="btn small" type="button" data-act="dw.set-a" ${hasToken && !w.setA ? '' : 'disabled'} title="${hasToken ? '' : '需要先配置 Cloudflare token'}">${w.setA ? '<span class="spinner-sm"></span>' : icon('globe')}<span>${w.setA ? '处理中…' : '一键建解析'}</span></button>
                   <button class="btn small" type="button" data-act="dw.check">${icon('reload')}<span>重新检测</span></button>
                 </div>`
               : ''}
@@ -6629,6 +6676,11 @@ async function handleAction(act, dataset, btn) {
           if (S.certs && S.certs.server) S.certs.server.loaded = false;
           await loadServerNginx(false);
           await loadServerNginxHealth({ force: true, silent: false });
+          if (S.server.nginx && S.server.nginx.error) {
+            toast('warn', '反代状态检测失败', S.server.nginx.error);
+          } else {
+            toast('success', '反代状态已刷新', '已同步服务器最新 80/443 网关与配置体检结果');
+          }
         });
         break;
       case 'server.nginx.health':
@@ -6648,24 +6700,67 @@ async function handleAction(act, dataset, btn) {
         });
         break;
       }
+      case 'server.caddy.add-https': {
+        const host = String(S.server.host || '').trim().toLowerCase();
+        const conns = connList();
+        const matched = host ? conns.find((c) => String(c.serverAddr || '').trim().toLowerCase() === host) : null;
+        setView('proxies');
+        renderProxies(true);
+        openProxyEditor({
+          mode: 'add',
+          proxy: {
+            type: 'https',
+            localIP: '127.0.0.1',
+            connectionId: matched ? matched.id : '',
+          },
+        });
+        break;
+      }
       case 'server.nginx.commentref': {
         const file = dataset.file || '';
-        const path = dataset.path || '';
+        const paths = (dataset.paths ? dataset.paths.split('|') : [dataset.path || '']).map((s) => s.trim()).filter(Boolean);
         const okGo = await confirmDialog({
-          title: '注释掉这条引用',
-          body: `将在 <code>${esc(file)}</code> 里把引用 <code>${esc(path)}</code> 的那几行注释掉（不删文件、不删站点），先备份成 <code>.bak-frpconsole-*</code>，再 <code>nginx -t</code> 校验并 reload；失败会自动还原。<br><br>之后这个站点就没有可用证书了——如果它还要用 https，请到证书页签发或选择另一张证书。`,
+          title: '关闭该站点 HTTPS（注释失效证书）',
+          body: `将在 <code>${esc(file)}</code> 里把引用失效证书的 <code>ssl_certificate</code> / <code>ssl_certificate_key</code> 及对应 <code>listen 443 ssl</code> 行一并注释掉（保留 80 访问，不删文件），先备份再 <code>nginx -t</code> 校验并 reload；失败会自动还原。`,
           confirmText: '注释并重载',
         });
         if (!okGo) break;
         await withBusy(btn, async () => {
-          const res = await FRP.serverNginxCommentRef({ file, paths: [path] });
+          const res = await FRP.serverNginxCommentRef({ file, paths });
           if (res && res.ok) {
             if (res.data && res.data.health) S.server.nginxHealth = res.data.health;
             S.server.confView = null;
-            toast('success', '已注释掉悬空引用', res.data.backup ? `备份：${res.data.backup}` : '');
+            toast('success', '已关闭失效 HTTPS 引用', res.data.backup ? `备份：${res.data.backup}` : '');
             if (S.certs && S.certs.server) S.certs.server.loaded = false;
-          await loadServerNginx(true);
-          loadServerFirewall(true).catch(() => {});
+            await loadServerNginx(true);
+            loadServerFirewall(true).catch(() => {});
+          } else {
+            toastResult(res);
+          }
+          renderServer(true);
+        });
+        break;
+      }
+      case 'server.nginx.disablesite': {
+        const file = dataset.file || '';
+        const sites = dataset.sites || '';
+        if (!file) break;
+        const okGo = await confirmDialog({
+          title: '停用该站点配置',
+          body: `将把 <code>${esc(file)}</code>${sites ? `（站点 ${esc(sites)}）` : ''} 改名为 <code>.disabled-frpconsole-*</code>（不会删除文件内容，随时可改回），然后执行 <code>nginx -t</code> 校验并 reload；若校验失败会自动还原。`,
+          confirmText: '停用并重载',
+          danger: true,
+        });
+        if (!okGo) break;
+        await withBusy(btn, async () => {
+          const res = await FRP.serverNginxDisableSite({ file });
+          if (res && res.ok) {
+            if (res.data && res.data.health) S.server.nginxHealth = res.data.health;
+            S.server.confView = null;
+            toast('success', '已停用该站点配置', 'nginx -t 校验通过并已重载');
+            if (S.certs && S.certs.server) S.certs.server.loaded = false;
+            await loadServerNginx(true);
+            loadServerFirewall(true).catch(() => {});
           } else {
             toastResult(res);
           }
@@ -6802,7 +6897,14 @@ async function handleAction(act, dataset, btn) {
         closeShellTerm();
         break;
       case 'server.firewall.refresh':
-        await withBusy(btn, () => loadServerFirewall(false));
+        await withBusy(btn, async () => {
+          await loadServerFirewall(false);
+          if (S.server.firewall && S.server.firewall.error) {
+            toast('warn', '端口与防火墙检测失败', S.server.firewall.error);
+          } else {
+            toast('success', '端口与连通已刷新', '已更新监听、规则与公网实测结果');
+          }
+        });
         break;
       case 'server.firewall.openone': {
         const port = Number(dataset.port);
@@ -7604,6 +7706,7 @@ async function handleAction(act, dataset, btn) {
         break;
       }
       case 'dw.set-a': {
+        if (S.certs.wizard.setA) break;
         const domain = String(S.certs.wizard.domain || '').trim();
         if (!domain) { toast('error', '请先输入域名'); break; }
         await withBusy(btn, async () => {
@@ -7683,7 +7786,52 @@ async function handleAction(act, dataset, btn) {
       }
       case 'cert.dns':
       case 'certs.dns': {
-        openDnsPanel(dataset.domain || dataset.name || '');
+        let onReturn = null;
+        if ($('#proxy-form') && S.proxyEdit) {
+          const val = (id) => {
+            const el = document.getElementById(id);
+            return el ? String(el.value || '') : '';
+          };
+          const domains = val('pf-domains').split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean);
+          const pluginType = currentProxyPlugin();
+          const snap = {
+            mode: S.proxyEdit.mode,
+            originalName: S.proxyEdit.originalName,
+            originalConnectionId: S.proxyEdit.originalConnectionId,
+            proxy: {
+              name: val('pf-name').trim(),
+              type: val('pf-type') || 'http',
+              localIP: val('pf-localip').trim() || '127.0.0.1',
+              localPort: val('pf-localport').trim(),
+              remotePort: val('pf-remote').trim(),
+              customDomains: domains,
+              subdomain: val('pf-subdomain').trim(),
+              openPath: val('pf-openpath').trim(),
+              connectionId: val('pf-target').trim(),
+              transport: {
+                useCompression: isOn('pf-compression'),
+                useEncryption: isOn('pf-encryption'),
+              },
+              plugin: pluginType ? {
+                type: pluginType,
+                crtPath: val('pf-plugin-crt').trim(),
+                keyPath: val('pf-plugin-key').trim(),
+                hostHeaderRewrite: val('pf-plugin-host').trim(),
+              } : null,
+            },
+          };
+          onReturn = () => {
+            openProxyEditor({
+              mode: snap.mode,
+              proxy: snap.proxy,
+              restoreMeta: {
+                originalName: snap.originalName,
+                originalConnectionId: snap.originalConnectionId,
+              },
+            });
+          };
+        }
+        openDnsPanel(dataset.domain || dataset.name || '', { onReturn });
         break;
       }
       case 'dns.refresh': {
@@ -7730,6 +7878,7 @@ async function handleAction(act, dataset, btn) {
         if (!S.dns || S.dns.busy) break;
         const id = dataset.id || '';
         const label = `${dataset.type || ''} ${dataset.content || ''}`.trim();
+        S.modalOnClose = null;
         const okDel = await confirmDialog({
           title: '删除 DNS 记录',
           body: `确定要删除 Cloudflare 里的这条记录吗？<div class="mono" style="margin-top:8px">${esc(label)}</div><div class="field-hint">删除后公网立刻解析不到这个域名（按 TTL 生效），如需恢复要重新添加。</div>`,
@@ -7738,7 +7887,14 @@ async function handleAction(act, dataset, btn) {
         });
         /* confirmDialog 会复用同一个 #modal-root 并 closeModal，确认/取消都会把 DNS 面板顶掉，
          * 所以这里先把面板放回去，用户取消也能继续看。 */
-        openModal(dnsPanelMarkup());
+        openModal(dnsPanelMarkup(), {
+          silentReplace: true,
+          onClose: () => {
+            const ret = S.dns && S.dns.onReturn;
+            if (S.dns) S.dns.onReturn = null;
+            if (typeof ret === 'function') ret();
+          },
+        });
         if (!okDel) break;
         S.dns.busy = true;
         renderDnsPanel();
@@ -7983,7 +8139,7 @@ function captureProxyDraft() {
   return S.proxyDraft;
 }
 
-function openProxyEditor({ mode, proxy = null, preset = null }) {
+function openProxyEditor({ mode, proxy = null, preset = null, restoreMeta = null }) {
   const current = proxy || {};
   const initial = {
     name: preset && preset.name ? preset.name : current.name || '',
@@ -8001,7 +8157,7 @@ function openProxyEditor({ mode, proxy = null, preset = null }) {
     pluginHostHeaderRewrite: current.plugin ? current.plugin.hostHeaderRewrite || '' : '',
     openPath: current.openPath || '',
     target: (() => {
-      if (mode === 'edit' && current.connectionId) return current.connectionId;
+      if (current.connectionId) return current.connectionId;
       const list = connList();
       const activeId = (S.state && S.state.activeConnectionId) || '';
       const activeConn = list.find((c) => c.id === activeId);
@@ -8010,7 +8166,7 @@ function openProxyEditor({ mode, proxy = null, preset = null }) {
       return (firstConfigured && firstConfigured.id) || activeId;
     })(),
   };
-  const draft = mode === 'add' && S.proxyDraft ? S.proxyDraft : null;
+  const draft = mode === 'add' && !restoreMeta && S.proxyDraft ? S.proxyDraft : null;
   if (draft) {
     if (!initial.name) initial.name = draft.name || '';
     if (!initial.customDomains) initial.customDomains = draft.customDomains || '';
@@ -8025,7 +8181,11 @@ function openProxyEditor({ mode, proxy = null, preset = null }) {
     if (!initial.pluginHostHeaderRewrite) initial.pluginHostHeaderRewrite = draft.pluginHostHeaderRewrite || '';
     if (draft.type) initial.type = draft.type;
   }
-  S.proxyEdit = { mode, originalName: current.name || '', originalConnectionId: mode === 'edit' ? (current.connectionId || initial.target) : '' };
+  S.proxyEdit = {
+    mode,
+    originalName: (restoreMeta && restoreMeta.originalName) || current.name || '',
+    originalConnectionId: mode === 'edit' ? ((restoreMeta && restoreMeta.originalConnectionId) || current.connectionId || initial.target) : '',
+  };
   const types = ['tcp', 'udp', 'http', 'https'];
   if (!types.includes(initial.type)) types.push(initial.type);
 
@@ -8772,17 +8932,24 @@ function confirmDeleteProxy(name, connId = '') {
 
 /* ----------------------------- 模态框 ---------------------------- */
 
-function openModal(html, { onClose } = {}) {
+function openModal(html, { onClose, silentReplace = false } = {}) {
   const prevOnClose = S.modalOnClose;
   S.modalOnClose = null;
-  if (typeof prevOnClose === 'function') prevOnClose();
+  if (!silentReplace && typeof prevOnClose === 'function') prevOnClose();
   const root = $('#modal-root');
-  root.innerHTML = `<div class="modal-backdrop" data-act="modal.close"></div>${html}`;
+  root.innerHTML = `<div class="modal-backdrop"></div>${html}`;
   root.classList.add('open');
   S.modalOpen = true;
   S.modalOnClose = typeof onClose === 'function' ? onClose : null;
   const backdrop = root.querySelector('.modal-backdrop');
-  if (backdrop) backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeModal(); });
+  if (backdrop) {
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) {
+        e.stopPropagation();
+        closeModal();
+      }
+    });
+  }
 }
 
 function closeModal() {

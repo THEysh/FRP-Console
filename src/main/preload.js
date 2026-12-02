@@ -122,6 +122,7 @@ contextBridge.exposeInMainWorld('FRP', {
   serverNginxRepair: (payload) => invoke('server:nginx-repair', payload),
   serverNginxConfView: (payload) => invoke('server:nginx-conf-view', payload),
   serverNginxCommentRef: (payload) => invoke('server:nginx-comment-ref', payload),
+  serverNginxDisableSite: (payload) => invoke('server:nginx-disable-site', payload),
   serverVhostEnable: (payload) => invoke('server:vhost-enable', payload),
   serverFirewallState: () => invoke('server:firewall-state'),
   serverFirewallOpen: () => invoke('server:firewall-open'),

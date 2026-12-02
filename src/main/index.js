@@ -3132,6 +3132,27 @@ function browserUrlFor(target) {
 
 /* 单条代理的三层检查。任何异常都收敛成一条失败结果：
  * 一条代理出问题不能让整轮检查作废（以前 Promise.all 一 reject，整轮全丢）。 */
+/* 记录刚同步到 Caddy 的域名（20 秒出证宽限期），避免保存代理后 1.2s 首轮健康探测误报「TLS 握手失败」。 */
+const caddyIssuingUntil = new Map();
+function markCaddyIssuing(domains = []) {
+  const until = Date.now() + 20000;
+  for (const d of (Array.isArray(domains) ? domains : [])) {
+    const key = String(d || '').trim().toLowerCase();
+    if (key) caddyIssuingUntil.set(key, until);
+  }
+}
+function isCaddyIssuing(domain) {
+  const key = String(domain || '').trim().toLowerCase();
+  if (!key) return false;
+  const until = caddyIssuingUntil.get(key) || 0;
+  if (!until) return false;
+  if (Date.now() >= until) {
+    caddyIssuingUntil.delete(key);
+    return false;
+  }
+  return true;
+}
+
 async function checkProxyHealth(p, ctx) {
   const at = Date.now();
   const layers = {};
@@ -3358,6 +3379,13 @@ async function checkProxyHealth(p, ctx) {
       hint = p.openPath
         ? `代理里填的访问路径是 ${p.openPath}，服务上返回了 404：确认路径大小写、结尾斜杠（多数服务要 /panel/ 而不是 /panel），或问一下这个服务的真实入口`
         : '很多服务（Go 面板、Jellyfin 前置等）根路径就是 404，入口在 /panel/ 之类的子路径：编辑这条代理，在「访问路径」里填上它，链接与检查都会跟着变';
+    } else if (pubDomain && isCaddyIssuing(pubDomain) && /ECONNRESET|EPROTO|ECONNABORTED|ECONNREFUSED|socket hang up|TLS|SSL|altname|not in the cert|CERT_ALTNAME_INVALID/i.test(String(pub.error || ''))) {
+      /* Caddy 刚同步该域名后通常需要 3~10 秒向 Let's Encrypt 走 HTTP-01 自动出证；
+       * 期间前几秒的 HTTPS 探测会收到 TLS 握手中断或 443 短暂未就绪，不应直接标红吓用户，而是给 20s 宽限期并 4s 后自动复测。 */
+      reason = 'Caddy 正在申请证书';
+      error = `Caddy 刚同步 ${pubDomain}，正在向 Let's Encrypt 自动签发证书（通常 5~10 秒），稍后会自动复测变绿`;
+      hint = '请等待几秒，本页会自动复测；若持续超过 30 秒仍未变绿，请确认域名 A 记录已指向服务器 IP 且 80/443 已放行';
+      scheduleHealth(4000);
     } else if (vhostOpts.nginxProxyEnabled && recentNginx && recentNginx.port443Free === true) {
       const gwMode = recentNginx.gatewayMode || 'host-nginx';
       if (gwMode === 'managed-caddy') {
@@ -3440,6 +3468,10 @@ async function checkProxyHealth(p, ctx) {
     }
     layers.public.hint = hint;
     return [p.name, { ok: false, reason, ms: (local.ms || 0) + (server.ms || 0) + (layers.public.ms || 0), error, layers, at, pathMissing: !!pub.pathMissing }];
+  }
+  if (type === 'http' || type === 'https') {
+    const okDomain = String(configModule.firstDomainOf(p) || '').trim().toLowerCase();
+    if (okDomain) caddyIssuingUntil.delete(okDomain);
   }
   return [p.name, {
     ok: true,
@@ -5639,18 +5671,34 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     const sendProgress = (step) => {
       try { event.sender.send('server:install-progress', step); } catch { /* window closed */ }
     };
-    /* 服务器上已经有 frps 时不需要上传，也就不用下载；没有才去按架构取一份。
-     * 二进制不再打进安装包，首次「从零初始化」时现下（约 18 MB），之后走缓存。 */
+    /* 服务器上已经有 frps 时不需要下载或上传；没有时优先让服务器直连 GitHub 下载并校验 SHA-256（海外 VPS 仅 1~2 秒），
+     * 若服务器无法直连 GitHub（如国内机器），无感回落到本机（走系统代理）下载并 gzip 压缩上传。 */
     let localBinary = '';
+    let remoteBinaryTmp = '';
     if (!(serverSession.info && serverSession.info.frpsInstalled)) {
-      const binary = await frpsBinary.ensure(arch, {
-        onProgress: ({ text, percent }) => sendProgress({ stage: 'download', text, percent }),
-      });
-      if (!binary.ok) return fail(withOutboundHint(binary.error, '下载 frps 二进制'));
-      localBinary = binary.path;
+      if (['amd64', 'arm64'].includes(arch)) {
+        sendProgress({ stage: 'download', text: `服务器直连下载 frps（${arch}，约 6.5 MB）…`, percent: 5 });
+        const remoteDl = await serverSession.downloadFrpsOnServer({
+          arch,
+          version: frpsBinary.FRP_VERSION,
+          releaseUrl: frpsBinary.releaseUrl(arch),
+          checksumsUrl: frpsBinary.checksumsUrl(),
+        }).catch(() => ({ ok: false }));
+        if (remoteDl && remoteDl.ok && remoteDl.remoteTmp) {
+          remoteBinaryTmp = remoteDl.remoteTmp;
+        }
+      }
+      if (!remoteBinaryTmp && !bootstrapCancelRequested && epoch === sessionEpoch) {
+        const binary = await frpsBinary.ensure(arch, {
+          onProgress: ({ text, percent }) => sendProgress({ stage: 'download', text, percent }),
+        });
+        if (!binary.ok) return fail(withOutboundHint(binary.error, '下载 frps 二进制'));
+        localBinary = binary.path;
+      }
     }
     // 下载 frps 耗时可达数十秒，下载完必须再校验是否已取消或已切服，防止误把 A 机配置装到 B 机上
     if (bootstrapCancelRequested) {
+      if (remoteBinaryTmp) await serverSession.exec(`rm -f '${remoteBinaryTmp}' 2>/dev/null || true`, 5000).catch(() => {});
       return fail('初始化已取消', { cancelled: true });
     }
     if (epoch !== sessionEpoch) {
@@ -5661,6 +5709,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     const result = await serverSession.bootstrap({
       content: generated.text,
       localBinary,
+      remoteBinaryTmp,
       configPath,
       unitName,
       onProgress: sendProgress,
@@ -5949,8 +5998,16 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     const routes = collectCaddyRoutesForSession(frpsHttpPort);
     const written = await serverSession.writeCaddyRoutes(routes);
     if (!written.ok) return { synced: false, error: written.error || '同步 Caddy 失败' };
+    markCaddyIssuing(written.domains || []);
     if (lastNginxState && lastNginxState.serverHost === serverSession.host) {
-      lastNginxState = { ...lastNginxState, caddyDomains: written.domains || [], frpsHttpPort, at: Date.now() };
+      const hasDomains = Array.isArray(written.domains) && written.domains.length > 0;
+      lastNginxState = {
+        ...lastNginxState,
+        caddyDomains: written.domains || [],
+        frpsHttpPort,
+        port443Free: hasDomains ? false : lastNginxState.port443Free,
+        at: Date.now(),
+      };
     }
     invalidateCertScanCache(serverSession.host, serverSession.port);
     return { synced: true, domains: written.domains || [], frpsHttpPort };
@@ -6000,6 +6057,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       const routes = collectCaddyRoutesForSession(frpsHttpPort);
       const written = await serverSession.writeCaddyRoutes(routes);
       if (!written.ok) return fail(written.error || '写入 Caddy 配置失败');
+      markCaddyIssuing(written.domains || []);
       const prof = profileForSession(serverSession);
       setProfileNginxProxy(prof.id, true);
       invalidateNginxCachesForHost(serverSession.host);
@@ -6033,8 +6091,16 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       const routes = collectCaddyRoutesForSession(frpsHttpPort);
       const written = await serverSession.writeCaddyRoutes(routes);
       if (!written.ok) return fail(written.error || '同步 Caddy 配置失败');
+      markCaddyIssuing(written.domains || []);
       if (lastNginxState && lastNginxState.serverHost === serverSession.host) {
-        lastNginxState = { ...lastNginxState, caddyDomains: written.domains || [], frpsHttpPort, at: Date.now() };
+        const hasDomains = Array.isArray(written.domains) && written.domains.length > 0;
+        lastNginxState = {
+          ...lastNginxState,
+          caddyDomains: written.domains || [],
+          frpsHttpPort,
+          port443Free: hasDomains ? false : lastNginxState.port443Free,
+          at: Date.now(),
+        };
       }
       invalidateCertScanCache(serverSession.host, serverSession.port);
       const dnsWarnings = await checkCaddyDnsWarnings(written.domains || []);
@@ -6139,6 +6205,24 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
         paths: (payload && payload.paths) || [],
       });
       if (!res.ok) return fail(res.error || '注释失败');
+      invalidateNginxCachesForHost(serverSession.host);
+      const health = await serverSession.checkNginxHealth().catch(() => null);
+      if (health && health.ok) nginxHealthCache = { at: Date.now(), host: serverSession.host, data: health };
+      return ok({ ...res, health: health && health.ok ? health : null });
+    } catch (e) {
+      return fail(String((e && e.message) || e));
+    }
+  });
+
+  ipcMain.handle('server:nginx-disable-site', async (event, payload = {}) => {
+    if (!serverSession.connected) return fail('尚未连接服务器');
+    try {
+      const files = Array.isArray(payload && payload.files)
+        ? payload.files
+        : (payload && payload.file ? [payload.file] : []);
+      const res = await serverSession.disableNginxSites({ files });
+      if (!res.ok) return fail(res.error || '停用站点失败');
+      invalidateCertScanCache(serverSession.host, serverSession.port);
       invalidateNginxCachesForHost(serverSession.host);
       const health = await serverSession.checkNginxHealth().catch(() => null);
       if (health && health.ok) nginxHealthCache = { at: Date.now(), host: serverSession.host, data: health };

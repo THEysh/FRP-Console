@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const { Client } = require('ssh2');
 const { parseConfig: frpsParseConfig, summary: frpsSummary } = require('./frpsconfig');
 const { stringify: tomlStringify } = require('smol-toml');
@@ -959,6 +960,8 @@ class ServerSession {
       this.client.sftp((err, sftp) => {
         if (err) return resolve({ ok: false, error: friendlyError(err) });
         sftp.fastPut(localPath, remotePath, {
+          concurrency: 64,
+          chunkSize: 65536,
           step: (transferred, chunk, total) => {
             if (onProgress) onProgress(transferred, total);
           },
@@ -969,6 +972,54 @@ class ServerSession {
         });
       });
     });
+  }
+
+  /* 优先让服务器直接从 GitHub Releases 下载并做官方 SHA-256 校验（海外 VPS 仅需 1~2 秒，无需走本机家宽上行）。
+   * 若服务器无法访问 GitHub（如国内云服务器）或缺少 curl/wget/sha256sum，8 秒内快速失败并返回 ok:false，由上层无感回落到本机压缩上传。 */
+  async downloadFrpsOnServer({ arch, version, releaseUrl, checksumsUrl } = {}) {
+    if (!this.connected) return { ok: false, error: '尚未连接服务器' };
+    if (!arch || !['amd64', 'arm64'].includes(arch)) return { ok: false, error: `不支持的架构：${arch}` };
+    if (!/^https:\/\//i.test(String(releaseUrl || '')) || !/^https:\/\//i.test(String(checksumsUrl || ''))) {
+      return { ok: false, error: '非法下载地址' };
+    }
+    const stamp = Date.now();
+    const tarName = `frp_${version}_linux_${arch}.tar.gz`;
+    const remoteTar = `/tmp/frps-console-dl-${stamp}.tar.gz`;
+    const remoteSums = `/tmp/frps-console-sums-${stamp}.txt`;
+    const remoteDir = `/tmp/frps-console-ext-${stamp}`;
+    const remoteTmp = `/tmp/frps-console-frps-${stamp}`;
+    const script = [
+      'set -e',
+      `TAR_FILE=${shellQuote(remoteTar)}`,
+      `SUMS_FILE=${shellQuote(remoteSums)}`,
+      `EXT_DIR=${shellQuote(remoteDir)}`,
+      `OUT_BIN=${shellQuote(remoteTmp)}`,
+      'cleanup() { rm -rf "$TAR_FILE" "$SUMS_FILE" "$EXT_DIR" 2>/dev/null || true; }',
+      'trap cleanup EXIT',
+      'command -v tar >/dev/null 2>&1 || { echo "NO_TAR"; exit 1; }',
+      'if command -v sha256sum >/dev/null 2>&1; then HASH_CMD="sha256sum"; elif command -v shasum >/dev/null 2>&1; then HASH_CMD="shasum -a 256"; else echo "NO_SHA256"; exit 1; fi',
+      'dl() { if command -v curl >/dev/null 2>&1; then curl -fSL --connect-timeout 8 --max-time 25 -o "$2" "$1" 2>/dev/null; elif command -v wget >/dev/null 2>&1; then wget -q --timeout=8 --tries=1 -O "$2" "$1" 2>/dev/null; else echo "NO_DL"; return 1; fi; }',
+      `dl ${shellQuote(releaseUrl)} "$TAR_FILE" || { echo "DL_TAR_FAIL"; exit 1; }`,
+      `dl ${shellQuote(checksumsUrl)} "$SUMS_FILE" || { echo "DL_SUMS_FAIL"; exit 1; }`,
+      `EXP=$(tr -d '\\r' < "$SUMS_FILE" | awk -v f=${shellQuote(tarName)} '$2 == f {print tolower($1); exit}')`,
+      '[ -n "$EXP" ] || { echo "NO_EXPECTED_HASH"; exit 1; }',
+      'ACT=$($HASH_CMD "$TAR_FILE" | awk \'{print $1}\' | tr \'A-F\' \'a-f\')',
+      '[ "$ACT" = "$EXP" ] || { echo "HASH_MISMATCH"; exit 1; }',
+      'mkdir -p "$EXT_DIR"',
+      'tar -xzf "$TAR_FILE" -C "$EXT_DIR"',
+      'FOUND=$(find "$EXT_DIR" -maxdepth 3 -type f -name frps | head -n 1)',
+      '[ -n "$FOUND" ] && [ -s "$FOUND" ] || { echo "NO_FRPS_IN_TAR"; exit 1; }',
+      'mv -f "$FOUND" "$OUT_BIN"',
+      'chmod 755 "$OUT_BIN"',
+      'echo "@@FRPS_DL_OK@@"',
+    ].join('\n');
+    const res = await this.exec(script, 38000);
+    if (res && res.ok && String(res.stdout || '').includes('@@FRPS_DL_OK@@')) {
+      return { ok: true, remoteTmp };
+    }
+    await this.exec(`rm -f ${shellQuote(remoteTmp)} 2>/dev/null || true`, 5000).catch(() => {});
+    const reason = firstLine(`${(res && res.stdout) || ''}\n${(res && res.stderr) || ''}`) || '服务器直连下载失败';
+    return { ok: false, error: reason };
   }
 
   async detectSudo() {
@@ -989,7 +1040,7 @@ class ServerSession {
     };
   }
 
-  async bootstrap({ content, localBinary, configPath = '/etc/frp/frps.toml', unitName = 'frps', onProgress, shouldCancel }) {
+  async bootstrap({ content, localBinary, remoteBinaryTmp = '', configPath = '/etc/frp/frps.toml', unitName = 'frps', onProgress, shouldCancel }) {
     if (!this.connected) return { ok: false, error: '尚未连接服务器', steps: [] };
     configPath = validConfigPath(configPath) || '/etc/frp/frps.toml';
     const steps = [];
@@ -999,13 +1050,17 @@ class ServerSession {
       if (onProgress) { try { onProgress(step); } catch { /* ignore */ } }
     };
 
+    const initialRemoteTmp = String(remoteBinaryTmp || '').trim();
     const sudo = await this.detectSudo();
-    if (!sudo.ok) return { ok: false, error: sudo.error, steps };
+    if (!sudo.ok) {
+      if (initialRemoteTmp) await this.exec(`rm -f ${shellQuote(initialRemoteTmp)} 2>/dev/null || true`, 5000).catch(() => {});
+      return { ok: false, error: sudo.error, steps };
+    }
     const prefix = sudo.prefix;
     // 取消支持：shouldCancel 由上层（server:bootstrap）通过取消令牌提供。
     // 每个关键步骤之间检查一次，取消即回滚已做的部分。
     const cancel = () => !!(shouldCancel && shouldCancel());
-    const rollback = { prefix, remoteTmp: '', installedBinary: false, wroteConfig: false, backup: '', configPath, serviceName: unitName, unitInstalled: false };
+    const rollback = { prefix, remoteTmp: initialRemoteTmp, installedBinary: false, wroteConfig: false, backup: '', configPath, serviceName: unitName, unitInstalled: false };
     const abort = async () => {
       report('cancel', '已取消，正在清理已安装的内容…', 0);
       await this._rollbackBootstrap(rollback);
@@ -1024,25 +1079,72 @@ class ServerSession {
       if (!arch || !['amd64', 'arm64'].includes(arch)) {
         return { ok: false, error: `暂不支持服务器架构 ${arch || 'unknown'}，仅支持 amd64 / arm64`, steps };
       }
-      if (!localBinary || !fs.existsSync(localBinary)) {
-        return { ok: false, error: `本机没有可用的 ${arch} 版 frps 二进制，无法自动上传`, steps };
+      let remoteTmp = String(remoteBinaryTmp || '').trim();
+      if (remoteTmp) {
+        rollback.remoteTmp = remoteTmp;
+        report('upload', '服务器已直连下载并校验 frps，跳过上传', 60);
+      } else {
+        if (!localBinary || !fs.existsSync(localBinary)) {
+          return { ok: false, error: `本机没有可用的 ${arch} 版 frps 二进制，无法自动上传`, steps };
+        }
+        remoteTmp = `/tmp/frps-console-frps-${Date.now()}`;
+        rollback.remoteTmp = remoteTmp;
+        if (cancel()) return abort();
+        /* 优先在本机 gzip 压缩后再 SFTP 上传（18 MB → ~6.5 MB，体积缩减 65%），传完远端解压；
+         * 压缩产物缓存到同目录 .gz 文件，后续再部署同架构机器免重复压缩。 */
+        let uploadSource = localBinary;
+        let uploadDest = remoteTmp;
+        let useGzip = false;
+        const hasGzip = firstLine((await this.exec('command -v gzip >/dev/null 2>&1 && echo yes || true', 5000)).stdout) === 'yes';
+        if (hasGzip) {
+          try {
+            const gzPath = `${localBinary}.gz`;
+            const binStat = fs.statSync(localBinary);
+            let needPack = true;
+            if (fs.existsSync(gzPath)) {
+              const gzStat = fs.statSync(gzPath);
+              if (gzStat.size > 512 * 1024 && gzStat.mtimeMs >= binStat.mtimeMs) needPack = false;
+            }
+            if (needPack) {
+              fs.writeFileSync(gzPath, zlib.gzipSync(fs.readFileSync(localBinary), { level: 6 }));
+            }
+            if (fs.existsSync(gzPath) && fs.statSync(gzPath).size < binStat.size) {
+              uploadSource = gzPath;
+              uploadDest = `${remoteTmp}.gz`;
+              useGzip = true;
+            }
+          } catch { /* 压缩失败则直接上传原文件 */ }
+        }
+        const totalMbInit = Math.max(1, Math.round(fs.statSync(uploadSource).size / 1048576));
+        report('upload', `上传 frps（${arch}${useGzip ? '，已压缩' : ''}，约 ${totalMbInit} MB）`, 12);
+        let lastPercent = -1;
+        let lastMb = -1;
+        const upload = await this.uploadFile(uploadSource, uploadDest, (transferred, total) => {
+          const percent = total ? 12 + Math.round((transferred / total) * 46) : 12;
+          const mb = (transferred / 1048576).toFixed(1);
+          const totalMb = Math.max(1, (total / 1048576)).toFixed(1);
+          if (percent === lastPercent && mb === lastMb) return;
+          lastPercent = percent;
+          lastMb = mb;
+          if (onProgress) { try { onProgress({ stage: 'upload', text: `上传 frps ${mb} / ${totalMb} MB`, percent }); } catch { /* ignore */ } }
+        });
+        if (cancel()) {
+          if (useGzip) await this.exec(`rm -f ${shellQuote(uploadDest)} 2>/dev/null || true`, 5000).catch(() => {});
+          return abort();
+        }
+        if (!upload.ok) {
+          await this.exec(`rm -f ${shellQuote(uploadDest)} 2>/dev/null || true`, 5000).catch(() => {});
+          return { ok: false, error: upload.error, steps };
+        }
+        if (useGzip) {
+          report('upload', '服务器解压 frps…', 60);
+          const gunzip = await this.exec(`gzip -dc ${shellQuote(uploadDest)} > ${shellQuote(remoteTmp)} && rm -f ${shellQuote(uploadDest)}`, 20000);
+          if (!gunzip.ok) {
+            await this.exec(`rm -f ${shellQuote(uploadDest)} ${shellQuote(remoteTmp)} 2>/dev/null || true`, 5000).catch(() => {});
+            return { ok: false, error: `服务器解压 frps 失败：${(gunzip.stderr || gunzip.stdout || '未知错误').trim()}`, steps };
+          }
+        }
       }
-      const remoteTmp = `/tmp/frps-console-frps-${Date.now()}`;
-      rollback.remoteTmp = remoteTmp;
-      if (cancel()) return abort();
-      report('upload', `上传 frps（${arch}，约 ${Math.max(1, Math.round(fs.statSync(localBinary).size / 1048576))} MB）`, 12);
-      let lastPercent = -1;
-      let lastMb = -1;
-      const upload = await this.uploadFile(localBinary, remoteTmp, (transferred, total) => {
-        const percent = total ? 12 + Math.round((transferred / total) * 48) : 12;
-        const mb = Math.round(transferred / 1048576);
-        if (percent === lastPercent && mb === lastMb) return;
-        lastPercent = percent;
-        lastMb = mb;
-        if (onProgress) { try { onProgress({ stage: 'upload', text: `上传 frps ${mb} / ${Math.max(1, Math.round(total / 1048576))} MB`, percent }); } catch { /* ignore */ } }
-      });
-      if (cancel()) return abort();
-      if (!upload.ok) return { ok: false, error: upload.error, steps };
 
       report('install', '安装 frps 到 /usr/local/bin/frps', 62);
       let install = await this.exec(`${prefix}install -m 755 ${shellQuote(remoteTmp)} /usr/local/bin/frps`, 20000);
@@ -1779,18 +1881,19 @@ class ServerSession {
     return String(domain || '').replace(/^\*\./, 'wildcard.').replace(/[\\/:*?"<>|]/g, '_');
   }
 
-  /* 探测服务器上的 nginx 状态 + 80/443 被谁占用 + 配置该写进哪个目录。 */
+  /* 探测服务器上的 nginx 状态 + 80/443 被谁占用 + 配置该写进哪个目录（单次 SSH RTT）。 */
   async detectNginxConfDir() {
-    const bt = await this.exec('[ -d /www/server/panel/vhost/nginx ] && echo /www/server/panel/vhost/nginx || true', 6000);
-    const btDir = firstLine(bt.stdout);
-    if (btDir) return { dir: btDir, managedBy: '宝塔面板' };
-    const confd = await this.exec('[ -d /etc/nginx/conf.d ] && echo /etc/nginx/conf.d || true', 6000);
-    const confdDir = firstLine(confd.stdout);
-    if (confdDir) return { dir: confdDir, managedBy: '' };
-    const sites = await this.exec('[ -d /etc/nginx/sites-enabled ] && echo /etc/nginx/sites-enabled || true', 6000);
-    const sitesDir = firstLine(sites.stdout);
-    if (sitesDir) return { dir: sitesDir, managedBy: '' };
-    return { dir: '/etc/nginx/conf.d', managedBy: '' };
+    const res = await this.exec(
+      'if [ -d /www/server/panel/vhost/nginx ]; then printf "/www/server/panel/vhost/nginx\\t宝塔面板\\n"; '
+      + 'elif [ -d /etc/nginx/conf.d ]; then printf "/etc/nginx/conf.d\\t\\n"; '
+      + 'elif [ -d /etc/nginx/sites-enabled ]; then printf "/etc/nginx/sites-enabled\\t\\n"; '
+      + 'else printf "/etc/nginx/conf.d\\t\\n"; fi',
+      6000,
+    );
+    const line = firstLine(res.stdout);
+    if (!line) return { dir: '/etc/nginx/conf.d', managedBy: '' };
+    const [dir = '/etc/nginx/conf.d', managedBy = ''] = line.split('\t');
+    return { dir: dir.trim() || '/etc/nginx/conf.d', managedBy: managedBy.trim() };
   }
 
   /* 轻量判断：nginx 反代配置 frp-console.conf 是否存在。只跑两次 SSH 命令
@@ -1839,20 +1942,75 @@ class ServerSession {
   }
 
   async _detectNginxImpl() {
-    const nginxBin = await this.detectNginxBinary();
+    /* 将原 7~11 次串行 SSH 探测合并为 1 条远端脚本（1 RTT），海外 VPS 下探测耗时从 6~10s 降至 ~0.6s。 */
+    const caddyConfQuoted = shellQuote(CADDY_MANAGED_CONF);
+    const script = [
+      'NGINX_BIN=$(command -v nginx 2>/dev/null || ([ -x /www/server/nginx/sbin/nginx ] && echo /www/server/nginx/sbin/nginx) || true)',
+      'printf "@@FRP_NGINX_BIN@@\\n%s\\n" "$NGINX_BIN"',
+      'printf "@@FRP_NGINX_VER@@\\n"',
+      'if [ -n "$NGINX_BIN" ]; then "$NGINX_BIN" -v 2>&1 | head -n 1 || true; fi',
+      'printf "@@FRP_SS@@\\n"',
+      "ss -lntp 2>/dev/null | grep -E ':(80|443)\\s' || true",
+      'printf "@@FRP_DOCKER@@\\n"',
+      "if command -v docker >/dev/null 2>&1; then docker ps --format '{{.Names}}\\t{{.Image}}\\t{{.Ports}}' 2>/dev/null || true; fi",
+      'CONF_DIR="/etc/nginx/conf.d"; MANAGED_BY=""',
+      'if [ -d /www/server/panel/vhost/nginx ]; then CONF_DIR="/www/server/panel/vhost/nginx"; MANAGED_BY="宝塔面板"; elif [ -d /etc/nginx/conf.d ]; then CONF_DIR="/etc/nginx/conf.d"; elif [ -d /etc/nginx/sites-enabled ]; then CONF_DIR="/etc/nginx/sites-enabled"; fi',
+      'printf "@@FRP_CONF_DIR@@\\n%s\\t%s\\n" "$CONF_DIR" "$MANAGED_BY"',
+      'CADDY_BIN=$(command -v caddy 2>/dev/null || true)',
+      'printf "@@FRP_CADDY_BIN@@\\n%s\\n" "$CADDY_BIN"',
+      'printf "@@FRP_CADDY_VER@@\\n"',
+      'if [ -n "$CADDY_BIN" ]; then "$CADDY_BIN" version 2>/dev/null | head -n 1 || true; fi',
+      'printf "@@FRP_CADDY_CONF@@\\n"',
+      `if [ -n "$CADDY_BIN" ] && [ -f ${caddyConfQuoted} ]; then echo "@@CADDY_EXISTS"; cat ${caddyConfQuoted} 2>/dev/null || true; fi`,
+      'PROXY_CONF="$CONF_DIR/frp-console.conf"',
+      'printf "@@FRP_PROXY_EXISTS@@\\n"',
+      'if [ -f "$PROXY_CONF" ]; then echo yes; fi',
+      'printf "@@FRP_PROXY_CONF@@\\n"',
+      'if [ -f "$PROXY_CONF" ]; then cat "$PROXY_CONF" 2>/dev/null || true; fi',
+      'printf "@@FRP_CERT_CHECK@@\\n"',
+      'if [ -f "$PROXY_CONF" ]; then grep -oE \'ssl_certificate[[:space:]]+[^;]+;\' "$PROXY_CONF" 2>/dev/null | sed -E \'s/ssl_certificate[[:space:]]+//; s/;//\' | while read -r p; do [ -n "$p" ] && [ ! -f "$p" ] && echo "MISSING $p"; done; fi',
+      'true',
+    ].join('\n');
+
+    const res = await this.exec(script, 15000);
+    const MARKERS = new Set([
+      '@@FRP_NGINX_BIN@@',
+      '@@FRP_NGINX_VER@@',
+      '@@FRP_SS@@',
+      '@@FRP_DOCKER@@',
+      '@@FRP_CONF_DIR@@',
+      '@@FRP_CADDY_BIN@@',
+      '@@FRP_CADDY_VER@@',
+      '@@FRP_CADDY_CONF@@',
+      '@@FRP_PROXY_EXISTS@@',
+      '@@FRP_PROXY_CONF@@',
+      '@@FRP_CERT_CHECK@@',
+    ]);
+    const sections = {};
+    let curKey = null;
+    for (const rawLine of String((res && res.stdout) || '').split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (MARKERS.has(trimmed)) {
+        curKey = trimmed;
+        sections[curKey] = [];
+      } else if (curKey) {
+        sections[curKey].push(rawLine);
+      }
+    }
+    const secText = (k) => (sections[k] || []).join('\n');
+
+    const nginxBin = firstLine(secText('@@FRP_NGINX_BIN@@'));
+    if (nginxBin) this._nginxBinCache = nginxBin;
     const installed = !!nginxBin;
-    let version = '';
-    if (installed) {
-      const v = await this.exec(`${shellQuote(nginxBin)} -v 2>&1 | head -n 1 || true`, 6000);
-      /* `nginx -v` 的输出是「nginx version: nginx/1.26.3」，两层前缀都要剥掉，
-       * 否则界面写成「nginx/1.26.3 · 就绪」，看起来像版本号写重了。 */
-      version = firstLine(`${v.stdout || ''}${v.stderr || ''}`)
+    /* `nginx -v` 的输出是「nginx version: nginx/1.26.3」，两层前缀都要剥掉，
+     * 否则界面写成「nginx/1.26.3 · 就绪」，看起来像版本号写重了。 */
+    const version = installed
+      ? firstLine(secText('@@FRP_NGINX_VER@@'))
         .replace(/^nginx version:\s*/i, '')
         .replace(/^nginx\//i, '')
-        .trim();
-    }
-    const ss = await this.exec("ss -lntp 2>/dev/null | grep -E ':(80|443)\\s' || true", 10000);
-    const listeners = this.parseListeners(ss.stdout || '');
+        .trim()
+      : '';
+    const listeners = this.parseListeners(secText('@@FRP_SS@@'));
     const p80 = listeners.filter((l) => l.port === 80);
     const p443 = listeners.filter((l) => l.port === 443);
     const isHostNginxListener = (l) => installed && /^nginx$/i.test(String((l && l.process) || ''));
@@ -1860,25 +2018,26 @@ class ServerSession {
     const port443Conflict = p443.some((l) => !isHostNginxListener(l));
     let dockerContainers = [];
     if (port80Conflict || port443Conflict) {
-      const dps = await this.exec("docker ps --format '{{.Names}}\\t{{.Image}}\\t{{.Ports}}' 2>/dev/null || true", 8000);
-      if (dps.ok && dps.stdout.trim()) {
-        dockerContainers = dps.stdout.split(/\r?\n/).filter(Boolean).map((line) => {
+      const dockerOut = secText('@@FRP_DOCKER@@').trim();
+      if (dockerOut) {
+        dockerContainers = dockerOut.split(/\r?\n/).filter(Boolean).map((line) => {
           const [name = '', image = '', ports = ''] = line.split('\t');
           return { name: name.trim(), image: image.trim(), ports: ports.trim() };
         });
       }
     }
-    const confInfo = await this.detectNginxConfDir();
-    const caddyBin = firstLine((await this.exec('command -v caddy 2>/dev/null || true', 6000)).stdout);
+    const confDirLine = firstLine(secText('@@FRP_CONF_DIR@@'));
+    const [confDirRaw = '/etc/nginx/conf.d', managedByRaw = ''] = confDirLine.split('\t');
+    const confInfo = { dir: confDirRaw.trim() || '/etc/nginx/conf.d', managedBy: managedByRaw.trim() };
+
+    const caddyBin = firstLine(secText('@@FRP_CADDY_BIN@@'));
     const caddyInstalled = !!caddyBin;
     let caddyVersion = '';
     let caddyManaged = false;
     let caddyDomains = [];
     if (caddyInstalled) {
-      const cv = await this.exec(`${shellQuote(caddyBin)} version 2>/dev/null | head -n 1 || true`, 6000);
-      caddyVersion = firstLine(cv.stdout).split(/\s+/)[0].replace(/^v/i, '');
-      const cm = await this.exec(`if [ -f ${shellQuote(CADDY_MANAGED_CONF)} ]; then echo "@@CADDY_EXISTS"; cat ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null; fi`, 6000);
-      const cmOut = String(cm.stdout || '');
+      caddyVersion = firstLine(secText('@@FRP_CADDY_VER@@')).split(/\s+/)[0].replace(/^v/i, '');
+      const cmOut = secText('@@FRP_CADDY_CONF@@');
       if (cmOut.startsWith('@@CADDY_EXISTS')) {
         const cmText = cmOut.slice('@@CADDY_EXISTS'.length);
         if (cmText.includes('FRP-Console managed') || cmText.trim()) {
@@ -1896,9 +2055,7 @@ class ServerSession {
       p443,
       dockerContainers,
     });
-    const confPath = `${confInfo.dir}/frp-console.conf`;
-    const proxyConf = await this.exec(`[ -f ${shellQuote(confPath)} ] && echo yes || true`, 6000);
-    const proxyConfigured = firstLine(proxyConf.stdout) === 'yes';
+    const proxyConfigured = firstLine(secText('@@FRP_PROXY_EXISTS@@')) === 'yes';
     /* 我们的反代配置文件里到底写了哪些域名：健康检查要据此区分
      * 「nginx 压根没为这个域名配 443」和「frps 上没有这个路由」——
      * 前者报成后者会把用户引向排查错方向（1.2.60）。 */
@@ -1906,17 +2063,8 @@ class ServerSession {
     let certs = [];
     let missingCertFiles = [];
     if (proxyConfigured) {
-      /* 读取配置的同时顺手校验配置里引用的每个 ssl_certificate 文件是否仍在磁盘上（0 额外 RTT），
-       * 避免证书文件已被删除时 detectNginx 依然误报「反代已就绪」。 */
-      const conf = await this.exec(
-        `cat ${shellQuote(confPath)} 2>/dev/null; echo "@@CERT_CHECK"; `
-        + `grep -oE 'ssl_certificate[[:space:]]+[^;]+;' ${shellQuote(confPath)} 2>/dev/null | sed -E 's/ssl_certificate[[:space:]]+//; s/;//' | while read -r p; do [ -n "$p" ] && [ ! -f "$p" ] && echo "MISSING $p"; done; true`,
-        8000,
-      );
-      const rawOut = String(conf.stdout || '');
-      const sepIdx = rawOut.indexOf('@@CERT_CHECK');
-      const text = sepIdx >= 0 ? rawOut.slice(0, sepIdx) : rawOut;
-      const chkText = sepIdx >= 0 ? rawOut.slice(sepIdx + '@@CERT_CHECK'.length) : '';
+      const text = secText('@@FRP_PROXY_CONF@@');
+      const chkText = secText('@@FRP_CERT_CHECK@@');
       for (const line of text.split('\n')) {
         const nameMatch = line.match(/^\s*server_name\s+([^;]+);/);
         if (nameMatch) {
@@ -2536,7 +2684,8 @@ class ServerSession {
         return { ok: false, error: `改写 ${file} 失败：${(sed.stderr || '').trim() || '未知错误'}` };
       }
       /* 改完立刻验证：nginx -t 不过就把这一个文件还原，避免越改越乱。 */
-      const test = await this.exec(`${prefix}nginx -t 2>&1`, 15000);
+      const nginxBin = (await this.detectNginxBinary()) || 'nginx';
+      const test = await this.exec(`${prefix}${shellQuote(nginxBin)} -t 2>&1`, 15000);
       const testText = `${test.stdout || ''}\n${test.stderr || ''}`;
       if (!test.ok && !/syntax is ok|test is successful/i.test(testText)) {
         await this.exec(`${prefix}cp -p ${shellQuote(backup)} ${shellQuote(file)}`, 10000);
@@ -2561,11 +2710,12 @@ class ServerSession {
    * 全部改完跑 nginx -t，失败就把所有文件改回原名 —— 站点不会在「半停用」状态。 */
   async disableNginxSites({ files } = {}) {
     if (!this.connected) return { ok: false, error: '尚未连接服务器' };
-    const list = (Array.isArray(files) ? files : []).map((f) => String(f || '').trim()).filter(Boolean);
-    if (!list.length) return { ok: false, error: '没有要停用的配置' };
+    const list = (Array.isArray(files) ? files : []).map((f) => validNginxConfPath(f)).filter(Boolean);
+    if (!list.length) return { ok: false, error: '没有可停用的 nginx 站点配置' };
     const sudo = await this.detectSudo();
     if (!sudo.ok) return sudo;
     const prefix = sudo.prefix;
+    const nginxBin = (await this.detectNginxBinary()) || 'nginx';
     const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const done = [];
     for (const file of list) {
@@ -2577,7 +2727,7 @@ class ServerSession {
       }
       done.push({ from: file, to: target });
     }
-    const test = await this.exec(`${prefix}nginx -t 2>&1`, 15000);
+    const test = await this.exec(`${prefix}${shellQuote(nginxBin)} -t 2>&1`, 15000);
     const testText = `${test.stdout || ''}\n${test.stderr || ''}`;
     if (!test.ok && !/syntax is ok|test is successful/i.test(testText)) {
       for (const d of done) await this.exec(`${prefix}mv -f ${shellQuote(d.to)} ${shellQuote(d.from)}`, 10000);
@@ -2813,7 +2963,8 @@ class ServerSession {
       const why = (install.stderr || install.stdout || '权限不足').trim();
       return { ok: false, error: `写入 nginx 配置失败：${why}${explainFsError(why)}` };
     }
-    const test = await this.exec(`${prefix}nginx -t 2>&1`, 15000);
+    const nginxBin = (await this.detectNginxBinary()) || 'nginx';
+    const test = await this.exec(`${prefix}${shellQuote(nginxBin)} -t 2>&1`, 15000);
     const testText = `${test.stdout || ''}\n${test.stderr || ''}`.trim();
     if (/\[emerg\]|\[error\]/i.test(testText)) {
       await this.exec(`${prefix}cp -p ${shellQuote(backup)} ${shellQuote(confPath)} 2>/dev/null || true`, 8000);
@@ -2865,17 +3016,33 @@ class ServerSession {
     const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
     const lines = original.split('\n');
     let changedLines = 0;
-    const next = lines.map((line) => {
+    const afterCert = lines.map((line) => {
       if (/^\s*#/.test(line)) return line;
-      if (!/ssl_certificate(_key)?\s+[^;]+;/.test(line)) return line;
+      if (!/(ssl_certificate(_key)?|ssl_trusted_certificate)\s+[^;]+;/.test(line)) return line;
       if (!needles.some((n) => line.includes(n))) return line;
       changedLines += 1;
       return `# ${line.trimEnd()}   # 由 FRP 控制台注释：证书文件不存在（${stamp}）`;
     });
     if (!changedLines) return { ok: true, changed: false, note: '没有找到需要注释的行（可能已被处理）' };
+    /* 注释掉缺失证书后，若该配置里已经没有任何有效的 ssl_certificate 行，
+     * 残留的 `listen 443 ssl;` 会让 nginx -t 直接报 "no ssl_certificate is defined" 并回滚，
+     * 这里顺手把对应的 443 SSL 监听行也注释掉（保留 80 HTTP 访问，且随时可取消注释恢复）。 */
+    const hasActiveCert = afterCert.some((line) => !/^\s*#/.test(line) && /^\s*ssl_certificate\s+[^;]+;/.test(line));
+    const next = hasActiveCert
+      ? afterCert
+      : afterCert.map((line) => {
+        if (/^\s*#/.test(line)) return line;
+        if (/^\s*listen\s+[^;]*(?::443\b|\b443\b)[^;]*\bssl\b[^;]*;/i.test(line)
+          || /^\s*listen\s+[^;]*(?::443\b|\b443\b)[^;]*\bquic\b[^;]*;/i.test(line)) {
+          changedLines += 1;
+          return `# ${line.trimEnd()}   # 由 FRP 控制台注释：已关闭失效 HTTPS 监听（${stamp}）`;
+        }
+        return line;
+      });
     const sudo = await this.detectSudo();
     if (!sudo.ok) return sudo;
     const prefix = sudo.prefix;
+    const nginxBin = (await this.detectNginxBinary()) || 'nginx';
     const stampFile = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const bak = await this.nginxBackup(target, prefix, stampFile);
     const backup = bak.ok ? bak.backup : '';
@@ -2888,7 +3055,7 @@ class ServerSession {
       const why = (install.stderr || install.stdout || '权限不足').trim();
       return { ok: false, error: `写入失败：${why}${explainFsError(why)}` };
     }
-    const test = await this.exec(`${prefix}nginx -t 2>&1`, 15000);
+    const test = await this.exec(`${prefix}${shellQuote(nginxBin)} -t 2>&1`, 15000);
     const testText = `${test.stdout || ''}\n${test.stderr || ''}`.trim();
     if (/\[emerg\]|\[error\]/i.test(testText)) {
       await this.exec(`${prefix}cp -p ${shellQuote(backup)} ${shellQuote(target)} 2>/dev/null || true`, 8000);
@@ -2928,7 +3095,8 @@ class ServerSession {
       const why = (install.stderr || install.stdout || '权限不足').trim();
       return { ok: false, changed: false, error: `写入 nginx 配置失败：${why}${explainFsError(why)}` };
     }
-    const test = await this.exec(`${prefix}nginx -t 2>&1`, 15000);
+    const nginxBin = (await this.detectNginxBinary()) || 'nginx';
+    const test = await this.exec(`${prefix}${shellQuote(nginxBin)} -t 2>&1`, 15000);
     const testText = `${test.stdout || ''}\n${test.stderr || ''}`;
     if (!test.ok && !/syntax is ok|test is successful/i.test(testText)) {
       await this.exec(`${prefix}cp -p ${shellQuote(backup)} ${shellQuote(confPath)} 2>/dev/null || true`, 8000);

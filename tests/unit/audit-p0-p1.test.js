@@ -290,32 +290,122 @@ test('ServerSession.scanCertificates() 脚本不含非法逗号，单证服务�
   assert.doesNotMatch(capturedScript, /\$\([^)]+\),/, 'for f in 列表里不能出现紧贴 $(...) 的逗号');
 });
 
-test('ServerSession.detectNginx() 识别已被删除的 ssl_certificate 文件并返回 missingCertFiles', async () => {
+test('ServerSession.detectNginx() 单次 SSH RTT 完成探测并识别 missingCertFiles', async () => {
   const session = new ServerSession();
   session.connected = true;
-  session.detectNginxBinary = async () => '/usr/sbin/nginx';
-  session.detectNginxConfDir = async () => ({ dir: '/etc/nginx/conf.d', managedBy: '' });
+  let execCalls = 0;
   session.exec = async (cmd) => {
-    if (cmd.includes('-v')) return { ok: true, stdout: '', stderr: 'nginx version: nginx/1.22.1' };
-    if (cmd.includes('ss -lntp')) return { ok: true, stdout: 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=100,fd=6))\nLISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=100,fd=7))' };
-    if (cmd.includes('command -v caddy')) return { ok: true, stdout: '' };
-    if (cmd.includes('[ -f') && cmd.includes('frp-console.conf')) return { ok: true, stdout: 'yes' };
-    if (cmd.includes('@@CERT_CHECK')) {
-      return {
-        ok: true,
-        stdout: [
-          'server {',
-          '  server_name finder.theysh.cn;',
-          '  ssl_certificate /etc/nginx/ssl/finder.theysh.cn/fullchain.pem;',
-          '}',
-          '@@CERT_CHECK',
-          'MISSING /etc/nginx/ssl/finder.theysh.cn/fullchain.pem',
-        ].join('\n'),
-      };
+    execCalls += 1;
+    assert.match(cmd, /@@FRP_NGINX_BIN@@/);
+    assert.match(cmd, /@@FRP_CERT_CHECK@@/);
+    return {
+      ok: true,
+      stdout: [
+        '@@FRP_NGINX_BIN@@',
+        '/usr/sbin/nginx',
+        '@@FRP_NGINX_VER@@',
+        'nginx version: nginx/1.22.1',
+        '@@FRP_SS@@',
+        'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=100,fd=6))',
+        'LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=100,fd=7))',
+        '@@FRP_DOCKER@@',
+        '@@FRP_CONF_DIR@@',
+        '/etc/nginx/conf.d\t',
+        '@@FRP_CADDY_BIN@@',
+        '@@FRP_CADDY_VER@@',
+        '@@FRP_CADDY_CONF@@',
+        '@@FRP_PROXY_EXISTS@@',
+        'yes',
+        '@@FRP_PROXY_CONF@@',
+        'server {',
+        '  server_name finder.theysh.cn;',
+        '  ssl_certificate /etc/nginx/ssl/finder.theysh.cn/fullchain.pem;',
+        '}',
+        '@@FRP_CERT_CHECK@@',
+        'MISSING /etc/nginx/ssl/finder.theysh.cn/fullchain.pem',
+      ].join('\n'),
+    };
+  };
+  const det = await session.detectNginx();
+  assert.equal(execCalls, 1, 'detectNginx() 应该合并为 1 次 SSH exec 调用');
+  assert.equal(det.version, '1.22.1');
+  assert.equal(det.proxyConfigured, true);
+  assert.deepEqual(det.serverNames, ['finder.theysh.cn']);
+  assert.deepEqual(det.missingCertFiles, ['/etc/nginx/ssl/finder.theysh.cn/fullchain.pem']);
+});
+
+test('ServerSession.commentCertRef() 同步注释失效证书与 listen 443 ssl 并兼容宝塔 nginx 路径', async () => {
+  const session = new ServerSession();
+  session.connected = true;
+  session.detectSudo = async () => ({ ok: true, prefix: '' });
+  session.detectNginxBinary = async () => '/www/server/nginx/sbin/nginx';
+  session.nginxBackup = async () => ({ ok: true, backup: '/var/backups/frp-console-nginx/www.theysh.cn.conf.bak' });
+  session.reloadNginx = async () => ({ ok: true });
+  let writtenText = '';
+  let testCmd = '';
+  const sampleConf = [
+    'server {',
+    '    listen 80;',
+    '    listen 443 ssl http2;',
+    '    server_name www.theysh.cn;',
+    '    ssl_certificate    /www/server/panel/vhost/cert/www.theysh.cn/fullchain.pem;',
+    '    ssl_certificate_key    /www/server/panel/vhost/cert/www.theysh.cn/privkey.pem;',
+    '}',
+  ].join('\n');
+  session.exec = async (cmd, _t, opts) => {
+    if (cmd.startsWith('cat ')) return { ok: true, stdout: sampleConf };
+    if (cmd.startsWith('base64 -d')) {
+      writtenText = Buffer.from(String(opts.stdin || '').trim(), 'base64').toString('utf8');
+      return { ok: true, stdout: '' };
+    }
+    if (cmd.includes('-t 2>&1')) {
+      testCmd = cmd;
+      return { ok: true, stdout: 'syntax is ok\ntest is successful' };
     }
     return { ok: true, stdout: '' };
   };
-  const det = await session.detectNginx();
-  assert.equal(det.proxyConfigured, true);
-  assert.deepEqual(det.missingCertFiles, ['/etc/nginx/ssl/finder.theysh.cn/fullchain.pem']);
+  const res = await session.commentCertRef({
+    file: '/www/server/panel/vhost/nginx/www.theysh.cn.conf',
+    paths: [
+      '/www/server/panel/vhost/cert/www.theysh.cn/fullchain.pem',
+      '/www/server/panel/vhost/cert/www.theysh.cn/privkey.pem',
+    ],
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.changed, true);
+  assert.equal(res.changedLines, 3, '应同时注释 fullchain.pem、privkey.pem 和 listen 443 ssl');
+  assert.match(writtenText, /^#.*listen 443 ssl http2;/m);
+  assert.match(writtenText, /^#.*fullchain\.pem;/m);
+  assert.match(writtenText, /^#.*privkey\.pem;/m);
+  assert.match(writtenText, /^\s*listen 80;/m, 'HTTP 80 监听应保留');
+  assert.match(testCmd, /\/www\/server\/nginx\/sbin\/nginx.*-t/, '应使用 detectNginxBinary() 路径执行 -t');
+});
+
+test('ServerSession.downloadFrpsOnServer() 校验参数与远端 SHA-256 下载脚本', async () => {
+  const session = new ServerSession();
+  session.connected = true;
+  // 非 https 地址必须被拒绝
+  const badUrl = await session.downloadFrpsOnServer({
+    arch: 'amd64',
+    version: '0.61.0',
+    releaseUrl: 'http://example.com/frp.tar.gz',
+    checksumsUrl: 'https://github.com/fatedier/frp/releases/download/v0.61.0/frp_sha256_checksums.txt',
+  });
+  assert.equal(badUrl.ok, false);
+
+  let capturedScript = '';
+  session.exec = async (cmd) => {
+    capturedScript = cmd;
+    return { ok: true, stdout: '@@FRPS_DL_OK@@\n' };
+  };
+  const okRes = await session.downloadFrpsOnServer({
+    arch: 'amd64',
+    version: '0.61.0',
+    releaseUrl: 'https://github.com/fatedier/frp/releases/download/v0.61.0/frp_0.61.0_linux_amd64.tar.gz',
+    checksumsUrl: 'https://github.com/fatedier/frp/releases/download/v0.61.0/frp_sha256_checksums.txt',
+  });
+  assert.equal(okRes.ok, true);
+  assert.match(okRes.remoteTmp, /^\/tmp\/frps-console-frps-\d+$/);
+  assert.match(capturedScript, /sha256sum/);
+  assert.match(capturedScript, /--connect-timeout 8/);
 });

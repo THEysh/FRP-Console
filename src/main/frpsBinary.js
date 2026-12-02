@@ -19,7 +19,8 @@ const path = require('node:path');
 const https = require('node:https');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
-const { app } = require('electron');
+const electron = (() => { try { return require('electron'); } catch { return {}; } })();
+const { app } = electron;
 const { ensureDir } = require('./util');
 
 /* 与 README 里写明的 frp 版本保持一致；换版本时这里和文档一起改。 */
@@ -88,6 +89,38 @@ function isUsableFile(file) {
 }
 
 function request(url, redirectsLeft, onResponse) {
+  /* 在 Electron 运行时优先使用 net.request（Chromium 网络栈），自动遵循 Windows 系统代理（Clash / v2ray 等）；
+   * 在单测或非 Electron 环境下回落到 Node 原生 https.get。 */
+  const useElectronNet = !!(electron.net && typeof electron.net.request === 'function' && app && typeof app.isReady === 'function' && app.isReady());
+  if (useElectronNet) {
+    let settled = false;
+    const finish = (res, err) => {
+      if (settled) return;
+      settled = true;
+      onResponse(res, err);
+    };
+    try {
+      const req = electron.net.request({ url, redirect: 'follow' });
+      req.setHeader('User-Agent', 'FRP-Console');
+      const timer = setTimeout(() => {
+        try { req.abort(); } catch { /* ignore */ }
+        finish(null, new Error('连接 GitHub 超时'));
+      }, 30000);
+      req.on('response', (res) => {
+        clearTimeout(timer);
+        finish(res);
+      });
+      req.on('error', (err) => {
+        clearTimeout(timer);
+        finish(null, err);
+      });
+      req.end();
+      return req;
+    } catch (err) {
+      finish(null, err);
+      return null;
+    }
+  }
   const req = https.get(url, { headers: { 'User-Agent': 'FRP-Console' } }, (res) => {
     try {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
@@ -113,16 +146,35 @@ function request(url, redirectsLeft, onResponse) {
 function download(url, destFile, onProgress) {
   return new Promise((resolve) => {
     const chunks = [];
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
     request(url, MAX_REDIRECTS, (res, err) => {
-      if (err) return resolve({ ok: false, error: err.message || String(err) });
+      if (err) return done({ ok: false, error: err.message || String(err) });
       if (!res || res.statusCode !== 200) {
-        if (res) res.resume();
-        return resolve({ ok: false, error: `下载失败（HTTP ${res ? res.statusCode : '无响应'}）` });
+        if (res && typeof res.resume === 'function') res.resume();
+        return done({ ok: false, error: `下载失败（HTTP ${res ? res.statusCode : '无响应'}）` });
       }
-      const total = Number(res.headers['content-length']) || 0;
+      const hasEncoding = !!(res.headers && res.headers['content-encoding']);
+      const total = hasEncoding ? 0 : (Number(res.headers['content-length']) || 0);
       let received = 0;
       let lastAt = 0;
+      let stallTimer = setTimeout(() => {
+        try { if (typeof res.destroy === 'function') res.destroy(); } catch { /* ignore */ }
+        done({ ok: false, error: '下载超时（传输中断）' });
+      }, 30000);
+      const resetStall = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          try { if (typeof res.destroy === 'function') res.destroy(); } catch { /* ignore */ }
+          done({ ok: false, error: '下载超时（传输中断）' });
+        }, 30000);
+      };
       res.on('data', (buf) => {
+        resetStall();
         chunks.push(buf);
         received += buf.length;
         const now = Date.now();
@@ -132,18 +184,26 @@ function download(url, destFile, onProgress) {
         }
       });
       res.on('end', () => {
+        clearTimeout(stallTimer);
         const data = Buffer.concat(chunks);
         if (total && data.length !== total) {
-          return resolve({ ok: false, error: `下载不完整（${data.length}/${total} 字节）` });
+          return done({ ok: false, error: `下载不完整（${data.length}/${total} 字节）` });
         }
         try {
           fs.writeFileSync(destFile, data);
         } catch (e) {
-          return resolve({ ok: false, error: `写入临时文件失败：${e.message}` });
+          return done({ ok: false, error: `写入临时文件失败：${e.message}` });
         }
-        resolve({ ok: true, size: data.length });
+        done({ ok: true, size: data.length });
       });
-      res.on('error', (e) => resolve({ ok: false, error: e.message || String(e) }));
+      res.on('aborted', () => {
+        clearTimeout(stallTimer);
+        done({ ok: false, error: '下载连接被中断' });
+      });
+      res.on('error', (e) => {
+        clearTimeout(stallTimer);
+        done({ ok: false, error: e.message || String(e) });
+      });
     });
   });
 }
