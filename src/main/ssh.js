@@ -511,10 +511,15 @@ class ServerSession {
     }
     if (this.client) {
       try { this.client.end(); } catch { /* ignore */ }
+      try { this.client.destroy(); } catch { /* ignore */ }
     }
     this.client = null;
     this.connected = false;
     this.info = null;
+    this._sudoCache = null;
+    this._nginxBinCache = undefined;
+    this._detectNginxPromise = null;
+    this._inspectCache = null;
     // 配置路径属于“这台服务器”，断开后必须清掉：
     // 否则换一台没有 frps.toml 的机器时，会拿上一台服务器的路径去读 / 写。
     this.configPath = '';
@@ -691,9 +696,9 @@ class ServerSession {
       'echo @@UNIT_ACTIVE; [ -n "$UNIT" ] && systemctl is-active -- "$UNIT" 2>/dev/null || true',
       'echo @@UNIT_ENABLED; [ -n "$UNIT" ] && systemctl is-enabled -- "$UNIT" 2>/dev/null || true',
       "echo @@UNIT_EXEC; [ -n \"$UNIT\" ] && systemctl cat \"$UNIT\" 2>/dev/null | grep -m1 '^ExecStart=' || true",
-      "echo @@CONFIG_STAMP; if [ -n \"$CFG\" ] && [ -f \"$CFG\" ]; then stat -c '%Y:%s' \"$CFG\" 2>/dev/null || stat -f '%m:%z' \"$CFG\" 2>/dev/null || true; fi",
+      "echo @@CONFIG_STAMP; if [ -n \"$CFG\" ] && [ -f \"$CFG\" ]; then stat -c '%y|%s' \"$CFG\" 2>/dev/null || stat -f '%m|%z' \"$CFG\" 2>/dev/null || true; fi",
       'echo @@CONFIG_VERIFY; if [ -n "$CFG" ] && [ -f "$CFG" ] && [ -n "$BIN" ]; then OUT=$("$BIN" verify -c "$CFG" 2>&1); RC=$?; printf \'%s\\n@@VERIFY_RC:%s\\n\' "$OUT" "$RC"; fi',
-      'echo @@NGINX_PROXY; for p in /etc/nginx/conf.d/frp-console.conf /etc/nginx/sites-enabled/frp-console.conf /www/server/panel/vhost/nginx/frp-console.conf /usr/local/nginx/conf/vhost/frp-console.conf; do [ -f "$p" ] && { echo yes; break; }; done',
+      'echo @@NGINX_PROXY; for p in /etc/nginx/conf.d/frp-console.conf /etc/nginx/sites-enabled/frp-console.conf /www/server/panel/vhost/nginx/frp-console.conf /usr/local/nginx/conf/vhost/frp-console.conf /etc/caddy/conf.d/frp-console.caddy; do [ -f "$p" ] && { echo yes; break; }; done',
       'echo @@CONFIG_CONTENT; [ -n "$CFG" ] && [ -f "$CFG" ] && head -c 262144 "$CFG" 2>/dev/null || true',
     ].join('; ');
 
@@ -967,10 +972,17 @@ class ServerSession {
   }
 
   async detectSudo() {
+    if (this._sudoCache && this._sudoCache.ok) return this._sudoCache;
     const uid = firstLine((await this.exec('id -u 2>/dev/null || true', 6000)).stdout);
-    if (uid === '0') return { ok: true, prefix: '' };
+    if (uid === '0') {
+      this._sudoCache = { ok: true, prefix: '' };
+      return this._sudoCache;
+    }
     const test = await this.exec('sudo -n true', 6000);
-    if (test.ok) return { ok: true, prefix: 'sudo -n ' };
+    if (test.ok) {
+      this._sudoCache = { ok: true, prefix: 'sudo -n ' };
+      return this._sudoCache;
+    }
     return {
       ok: false,
       error: '当前 SSH 账户不是 root，且没有配置免密 sudo。请使用 root，或为该账户配置 NOPASSWD sudo 后再初始化。',
@@ -1208,16 +1220,16 @@ class ServerSession {
     const prefix = state.prefix || '';
     const cmds = [];
     if (state.remoteTmp) cmds.push(`rm -f ${shellQuote(state.remoteTmp)} 2>/dev/null || true`);
-    if (state.installedBinary) cmds.push(`rm -f /usr/local/bin/frps 2>/dev/null || true`);
+    if (state.installedBinary) cmds.push(`${prefix}rm -f /usr/local/bin/frps 2>/dev/null || true`);
     if (state.unitInstalled && state.serviceName) {
       cmds.push(`${prefix}systemctl stop ${shellQuote(state.serviceName)} 2>/dev/null || true`);
       cmds.push(`${prefix}systemctl disable ${shellQuote(state.serviceName)} 2>/dev/null || true`);
-      cmds.push(`rm -f /etc/systemd/system/${state.serviceName}.service 2>/dev/null || true`);
+      cmds.push(`${prefix}rm -f ${shellQuote(`/etc/systemd/system/${state.serviceName}.service`)} 2>/dev/null || true`);
       cmds.push(`${prefix}systemctl daemon-reload 2>/dev/null || true`);
     }
     if (state.wroteConfig && state.configPath) {
       if (state.backup) cmds.push(`${prefix}cp -p ${shellQuote(state.backup)} ${shellQuote(state.configPath)} 2>/dev/null || true`);
-      else cmds.push(`rm -f ${shellQuote(state.configPath)} 2>/dev/null || true`);
+      else cmds.push(`${prefix}rm -f ${shellQuote(state.configPath)} 2>/dev/null || true`);
     }
     for (const cmd of cmds) { try { await this.exec(cmd, 8000); } catch { /* ignore */ } }
     return { rolledBack: cmds.length > 0 };
@@ -1289,9 +1301,9 @@ class ServerSession {
     const isRhel = /rhel|centos|fedora|rocky|almalinux|alma|openeuler/.test(id);
 
     if (isRhel) {
-      const install = await this.exec(`${prefix}command -v firewall-cmd >/dev/null 2>&1 && echo installed || (yum install -y firewalld 2>/dev/null || dnf install -y firewalld 2>/dev/null)`, 120000);
+      const install = await this.exec(`command -v firewall-cmd >/dev/null 2>&1 && echo installed || (${prefix}yum install -y firewalld 2>/dev/null || ${prefix}dnf install -y firewalld 2>/dev/null)`, 120000);
       if (!install.ok) return { ok: false, error: `安装 firewalld 失败：${firstLine(install.stderr || install.stdout)}` };
-      await this.exec(`${prefix}systemctl enable --now firewalld 2>/dev/null || service firewalld start 2>/dev/null || true`, 20000);
+      await this.exec(`${prefix}systemctl enable --now firewalld 2>/dev/null || ${prefix}service firewalld start 2>/dev/null || true`, 20000);
       await sleep(1500);
       const opened = [];
       const notes = [];
@@ -1306,7 +1318,7 @@ class ServerSession {
     }
 
     // 默认 ufw（Debian/Ubuntu 系）
-    const install = await this.exec(`${prefix}command -v ufw >/dev/null 2>&1 && echo installed || apt-get install -y ufw 2>/dev/null`, 120000);
+    const install = await this.exec(`command -v ufw >/dev/null 2>&1 && echo installed || ${prefix}apt-get install -y ufw 2>/dev/null`, 120000);
     if (!install.ok) return { ok: false, error: `安装 ufw 失败：${firstLine(install.stderr || install.stdout)}` };
     const opened = [];
     const notes = [];
@@ -1464,19 +1476,29 @@ class ServerSession {
   }
 
   // 检测服务器防火墙类型与运行状态（ufw / firewalld / 裸 iptables / 无）。
-  // 只做只读探测，不改任何规则；放行端口交给 openFirewallPorts。
+  // 单次 SSH 往返完成全部探测，替代旧版最多 5 次串行 exec。
   async detectFirewall() {
     if (!this.connected) return { manager: 'none', active: false, statusText: '尚未连接服务器' };
-    const ufwActive = /status: active/i.test((await this.exec('command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | head -n 1 || true', 8000)).stdout || '');
-    if (ufwActive) return { manager: 'ufw', active: true, statusText: 'ufw 已启用（active）' };
-    const fwRunning = /running/.test((await this.exec('command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state 2>/dev/null || true', 8000)).stdout || '');
-    if (fwRunning) return { manager: 'firewalld', active: true, statusText: 'firewalld 正在运行' };
-    const ufwExists = firstLine((await this.exec('command -v ufw 2>/dev/null || true', 6000)).stdout);
-    if (ufwExists) return { manager: 'ufw', active: false, statusText: '已安装 ufw 但未启用（inactive），防火墙未拦截' };
-    const fwExists = firstLine((await this.exec('command -v firewall-cmd 2>/dev/null || true', 6000)).stdout);
-    if (fwExists) return { manager: 'firewalld', active: false, statusText: '已安装 firewalld 但未运行，防火墙未拦截' };
-    const ipt = await this.exec('command -v iptables >/dev/null 2>&1 && echo yes || true', 6000);
-    if (/yes/.test(ipt.stdout || '')) return { manager: 'iptables', active: true, statusText: '使用 iptables（规则不持久化，重启后丢失）' };
+    const script = [
+      'if command -v ufw >/dev/null 2>&1; then',
+      '  if ufw status 2>/dev/null | head -n 1 | grep -qi "status: active"; then echo "UFW_ACTIVE"; exit 0; fi',
+      '  UFW_HAS=1',
+      'fi',
+      'if command -v firewall-cmd >/dev/null 2>&1; then',
+      '  if firewall-cmd --state 2>/dev/null | grep -q "running"; then echo "FWD_ACTIVE"; exit 0; fi',
+      '  FWD_HAS=1',
+      'fi',
+      'if [ "$UFW_HAS" = 1 ]; then echo "UFW_INACTIVE"; exit 0; fi',
+      'if [ "$FWD_HAS" = 1 ]; then echo "FWD_INACTIVE"; exit 0; fi',
+      'if command -v iptables >/dev/null 2>&1; then echo "IPTABLES"; exit 0; fi',
+      'echo "NONE"',
+    ].join('\n');
+    const tag = firstLine((await this.exec(script, 10000)).stdout);
+    if (tag === 'UFW_ACTIVE') return { manager: 'ufw', active: true, statusText: 'ufw 已启用（active）' };
+    if (tag === 'FWD_ACTIVE') return { manager: 'firewalld', active: true, statusText: 'firewalld 正在运行' };
+    if (tag === 'UFW_INACTIVE') return { manager: 'ufw', active: false, statusText: '已安装 ufw 但未启用（inactive），防火墙未拦截' };
+    if (tag === 'FWD_INACTIVE') return { manager: 'firewalld', active: false, statusText: '已安装 firewalld 但未运行，防火墙未拦截' };
+    if (tag === 'IPTABLES') return { manager: 'iptables', active: true, statusText: '使用 iptables（规则不持久化，重启后丢失）' };
     return { manager: 'none', active: false, statusText: '未检测到 ufw / firewalld / iptables' };
   }
 
@@ -1554,8 +1576,8 @@ class ServerSession {
 
     // 裸 iptables（规则不持久化，重启后丢失；仅兜底）
     for (const { port, proto, label } of ports) {
-      const cmd = `iptables -C INPUT -p ${proto} --dport ${port} -j ACCEPT 2>/dev/null || iptables -I INPUT -p ${proto} --dport ${port} -j ACCEPT`;
-      const r = await this.exec(`${prefix}${cmd}`, 15000);
+      const cmd = `${prefix}iptables -C INPUT -p ${proto} --dport ${port} -j ACCEPT 2>/dev/null || ${prefix}iptables -I INPUT -p ${proto} --dport ${port} -j ACCEPT`;
+      const r = await this.exec(cmd, 15000);
       if (r.ok) opened.push(`${label}(${port}/${proto})`);
       else notes.push(`${label}(${port}/${proto}) 开端口失败：${firstLine(r.stderr || r.stdout)}`);
     }
@@ -1618,8 +1640,8 @@ class ServerSession {
     for (const protoSafe of protos) {
       for (const r of ranges) {
         const dport = r.start === r.end ? `${r.start}` : `${r.start}:${r.end}`;
-        const cmd = `iptables -C INPUT -p ${protoSafe} --dport ${dport} -j ACCEPT 2>/dev/null || iptables -I INPUT -p ${protoSafe} --dport ${dport} -j ACCEPT`;
-        const rr = await this.exec(`${prefix}${cmd}`, 15000);
+        const cmd = `${prefix}iptables -C INPUT -p ${protoSafe} --dport ${dport} -j ACCEPT 2>/dev/null || ${prefix}iptables -I INPUT -p ${protoSafe} --dport ${dport} -j ACCEPT`;
+        const rr = await this.exec(cmd, 15000);
         if (rr.ok) opened.push(`${r.label}/${protoSafe}`);
         else notes.push(`${r.label}/${protoSafe} 放行失败：${firstLine(rr.stderr || rr.stdout)}`);
       }
@@ -1629,9 +1651,9 @@ class ServerSession {
 
   // 读防火墙「当前实际放行」的端口/范围规则（只读，不改任何规则）。
   // 返回结构化数组 [{ port, proto, spec }]，spec 是展示文本（如 '7000/tcp'、'8000:9000/tcp'）。
-  async readFirewallAllowed() {
+  async readFirewallAllowed(detOpt = null) {
     if (!this.connected) return [];
-    const det = await this.detectFirewall();
+    const det = detOpt || await this.detectFirewall();
     const out = [];
     const seen = new Set();
     const push = (spec, proto, port) => {
@@ -1727,7 +1749,7 @@ class ServerSession {
 
     // 裸 iptables（规则不持久化，重启后丢失；仅兜底）
     for (const spec of list) {
-      const m = /^([0-9]+)(?::|-([0-9]+))?\/(tcp|udp)$/i.exec(spec);
+      const m = /^([0-9]+)(?:[:-]([0-9]+))?\/(tcp|udp)$/i.exec(spec);
       if (!m) { notes.push(`${spec} 删除失败：无法解析`); continue; }
       const dport = m[2] ? `${m[1]}:${m[2]}` : `${m[1]}`;
       const r = await this.exec(`${prefix}iptables -D INPUT -p ${m[3].toLowerCase()} --dport ${dport} -j ACCEPT 2>&1`, 15000);
@@ -1778,7 +1800,10 @@ class ServerSession {
     if (!this.connected) return false;
     try {
       const confInfo = await this.detectNginxConfDir();
-      const proxyConf = await this.exec(`[ -f ${shellQuote(`${confInfo.dir}/frp-console.conf`)} ] && echo yes || true`, 6000);
+      const proxyConf = await this.exec(
+        `([ -f ${shellQuote(`${confInfo.dir}/frp-console.conf`)} ] || [ -f ${shellQuote(CADDY_MANAGED_CONF)} ]) && echo yes || true`,
+        6000,
+      );
       return firstLine(proxyConf.stdout) === 'yes';
     } catch { return false; }
   }
@@ -1793,15 +1818,27 @@ class ServerSession {
   }
 
   async detectNginxBinary() {
+    if (this._nginxBinCache) return this._nginxBinCache;
     const res = await this.exec(
       'command -v nginx 2>/dev/null || ([ -x /www/server/nginx/sbin/nginx ] && echo /www/server/nginx/sbin/nginx) || true',
       6000,
     );
-    return firstLine(res.stdout);
+    const bin = firstLine(res.stdout);
+    if (bin) this._nginxBinCache = bin;
+    return bin;
   }
 
   async detectNginx() {
     if (!this.connected) return { installed: false, error: '尚未连接服务器' };
+    if (this._detectNginxPromise) return this._detectNginxPromise;
+    const p = this._detectNginxImpl().finally(() => {
+      if (this._detectNginxPromise === p) this._detectNginxPromise = null;
+    });
+    this._detectNginxPromise = p;
+    return p;
+  }
+
+  async _detectNginxImpl() {
     const nginxBin = await this.detectNginxBinary();
     const installed = !!nginxBin;
     let version = '';
@@ -1840,11 +1877,11 @@ class ServerSession {
     if (caddyInstalled) {
       const cv = await this.exec(`${shellQuote(caddyBin)} version 2>/dev/null | head -n 1 || true`, 6000);
       caddyVersion = firstLine(cv.stdout).split(/\s+/)[0].replace(/^v/i, '');
-      const cm = await this.exec(`[ -f ${shellQuote(CADDY_MANAGED_CONF)} ] && cat ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null || true`, 6000);
-      const cmText = String(cm.stdout || '');
-      if (cmText.includes('FRP-Console managed') || cmText.trim()) {
-        const existsManaged = firstLine((await this.exec(`[ -f ${shellQuote(CADDY_MANAGED_CONF)} ] && echo yes || true`, 4000)).stdout) === 'yes';
-        if (existsManaged) {
+      const cm = await this.exec(`if [ -f ${shellQuote(CADDY_MANAGED_CONF)} ]; then echo "@@CADDY_EXISTS"; cat ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null; fi`, 6000);
+      const cmOut = String(cm.stdout || '');
+      if (cmOut.startsWith('@@CADDY_EXISTS')) {
+        const cmText = cmOut.slice('@@CADDY_EXISTS'.length);
+        if (cmText.includes('FRP-Console managed') || cmText.trim()) {
           caddyManaged = true;
           caddyDomains = parseCaddyDomains(cmText);
         }
@@ -2621,8 +2658,8 @@ class ServerSession {
       'server {',
       '    listen 443 ssl;',
       `    server_name ${serverNames};`,
-      `    ssl_certificate ${certDir}/fullchain.pem;`,
-      `    ssl_certificate_key ${certDir}/key.pem;`,
+      `    ssl_certificate ${certFile};`,
+      `    ssl_certificate_key ${keyFile};`,
       ...redirectLines,
       ...proxyLines,
       '}',
@@ -2671,9 +2708,23 @@ class ServerSession {
    * 全程只读：一条 nginx -t + 一条批量 test -f，不改任何东西。 */
   async checkNginxHealth() {
     if (!this.connected) return { ok: false, error: '尚未连接服务器' };
+    const nginxBin = await this.detectNginxBinary();
+    if (!nginxBin) {
+      return {
+        ok: true,
+        skipped: true,
+        testOk: true,
+        testText: '',
+        refCount: 0,
+        fileCount: 0,
+        missing: [],
+        missingCount: 0,
+        ownConf: '',
+        checkedAt: Date.now(),
+      };
+    }
     const sudo = await this.detectSudo();
     const prefix = sudo.ok ? sudo.prefix : '';
-    const nginxBin = (await this.detectNginxBinary()) || 'nginx';
     const test = await this.exec(`${prefix}${shellQuote(nginxBin)} -t 2>&1`, 20000);
     const testText = `${test.stdout || ''}\n${test.stderr || ''}`.trim();
     const testOk = /syntax is ok|test is successful/i.test(testText) && !/\[emerg\]|\[error\]/i.test(testText);
@@ -2888,7 +2939,8 @@ class ServerSession {
     const sudo = await this.detectSudo();
     if (!sudo.ok) return sudo;
     const prefix = sudo.prefix;
-    const test = await this.exec(`${prefix}nginx -t 2>&1`, 15000);
+    const nginxBin = (await this.detectNginxBinary()) || 'nginx';
+    const test = await this.exec(`${prefix}${shellQuote(nginxBin)} -t 2>&1`, 15000);
     const testText = `${test.stdout || ''}\n${test.stderr || ''}`;
     if (!test.ok && !/syntax is ok|test is successful/i.test(testText)) {
       const raw = (test.stderr || test.stdout || '未知错误').trim();
@@ -2899,7 +2951,7 @@ class ServerSession {
       }
       return { ok: false, error: `nginx 配置校验失败：${raw}` };
     }
-    const reload = await this.exec(`${prefix}systemctl reload nginx 2>&1 || ${prefix}service nginx reload 2>&1 || ${prefix}nginx -s reload 2>&1`, 15000);
+    const reload = await this.exec(`${prefix}systemctl reload nginx 2>&1 || ${prefix}service nginx reload 2>&1 || ${prefix}${shellQuote(nginxBin)} -s reload 2>&1`, 15000);
     if (!reload.ok) {
       const raw = (reload.stderr || reload.stdout || '未知错误').trim();
       if (/command not found|No such file or directory/i.test(raw)) {

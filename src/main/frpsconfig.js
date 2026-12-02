@@ -89,10 +89,10 @@ function normalizeAllowPorts(list) {
 }
 
 function allowPortsToText(list) {
-  if (!Array.isArray(list)) return '';
-  return list
+  const normalized = normalizeAllowPorts(list);
+  if (!normalized.length) return '';
+  return normalized
     .map((entry) => {
-      if (!entry || typeof entry !== 'object') return '';
       if (entry.single != null) return String(entry.single);
       if (entry.start != null && entry.end != null) return `${entry.start}-${entry.end}`;
       return '';

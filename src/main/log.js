@@ -157,46 +157,71 @@ class LogFollower extends EventEmitter {
     }
   }
 
+  async readRangeAsync(start, end) {
+    const fh = await fs.promises.open(this.file, 'r');
+    try {
+      const len = Math.max(0, end - start);
+      const buffer = Buffer.alloc(len);
+      let read = 0;
+      while (read < buffer.length) {
+        const res = await fh.read(buffer, read, buffer.length - read, start + read);
+        if (!res || res.bytesRead <= 0) break;
+        read += res.bytesRead;
+      }
+      return buffer.subarray(0, read);
+    } finally {
+      await fh.close().catch(() => {});
+    }
+  }
+
   pushLine(line) {
     this.lines.push(line);
     if (this.lines.length > this.maxLines) this.lines.splice(0, this.lines.length - this.maxLines);
   }
 
-  poll() {
-    if (!this.file) return;
-    let stat;
+  async poll() {
+    if (!this.file || this._polling) return;
+    this._polling = true;
+    const file = this.file;
     try {
-      stat = fs.statSync(this.file);
-    } catch {
-      return;
-    }
-    if (stat.size <= this.offset) {
-      if (stat.size < this.offset) {
-        this.offset = 0;
-        this.pending = '';
-        this.emit('reset');
+      let stat;
+      try {
+        stat = await fs.promises.stat(file);
+      } catch {
+        return;
       }
-      return;
+      if (this.file !== file) return;
+      if (stat.size <= this.offset) {
+        if (stat.size < this.offset) {
+          this.offset = 0;
+          this.pending = '';
+          this.emit('reset');
+        }
+        return;
+      }
+      let data;
+      try {
+        data = await this.readRangeAsync(this.offset, stat.size);
+      } catch {
+        return;
+      }
+      if (this.file !== file) return;
+      this.offset = stat.size;
+      const chunk = this.pending + data.toString('utf8');
+      const parts = chunk.split('\n');
+      this.pending = parts.pop() || '';
+      const added = [];
+      for (const part of parts) {
+        if (!part.trim()) continue;
+        const line = parseLine(part, ++this.seq);
+        if (!line) continue;
+        this.pushLine(line);
+        added.push(line);
+      }
+      if (added.length) this.emit('lines', added);
+    } finally {
+      this._polling = false;
     }
-    let data;
-    try {
-      data = this.readRange(this.offset, stat.size);
-    } catch {
-      return;
-    }
-    this.offset = stat.size;
-    const chunk = this.pending + data.toString('utf8');
-    const parts = chunk.split('\n');
-    this.pending = parts.pop() || '';
-    const added = [];
-    for (const part of parts) {
-      if (!part.trim()) continue;
-      const line = parseLine(part, ++this.seq);
-      if (!line) continue;
-      this.pushLine(line);
-      added.push(line);
-    }
-    if (added.length) this.emit('lines', added);
   }
 
   recent(limit = this.maxLines) {

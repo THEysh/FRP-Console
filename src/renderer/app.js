@@ -383,8 +383,12 @@ function activeConnId() {
 }
 function connRuntimeLabel(conn) {
   const rt = conn.runtime || {};
+  if (rt.foreign) return '外部 frpc 在跑';
+  if (rt.tunnelDown) return '隧道未注册';
   if (rt.connected) return '已连上服务器';
   if (rt.mode === 'starting') return '正在连接';
+  if (rt.reconnect && rt.reconnect.active) return '自动重连中';
+  if (rt.running) return '连接中';
   if (rt.mode === 'external') return '外部 frpc 在跑';
   return '未启动';
 }
@@ -612,6 +616,7 @@ function overviewKey() {
     m: r.mode, c: r.connected, p: r.pid, since: r.since, api: r.apiError,
     // 连接失败原因（已去掉时间戳，同一错误重试时字符串不变，不会引起频繁重渲染）
     ce: r.connectKind || '', cx: r.connectError ? 1 : 0, lf: r.loginFailed ? 1 : 0, pd: r.pending ? 1 : 0,
+    rc: r.reconnect ? [r.reconnect.state, r.reconnect.attempts, Math.round((r.reconnect.nextInMs || 0) / 1000), r.reconnect.slowMode ? 1 : 0].join(':') : '',
     svc: svc.state, svcType: svc.startType,
     counts: s.counts, cfgErr: s.configError,
     // 隧道在跑但已无档案：这个提示的出现/消失必须触发重绘
@@ -972,12 +977,12 @@ function renderOverview(force = false) {
         <div class="card metric">
           <div class="metric-top"><span class="metric-label">${term(`在线代理${metricScope}`, '真正通过了「本地服务 → 隧道 → 公网」三层检测的映射；没测完的不算。')}</span><span class="metric-icon">${icon('activity')}</span></div>
           <div class="metric-value">${esc(mc.online)}<small> / ${esc(mc.total)}</small></div>
-          <div class="metric-foot"><span class="${!config.serverAddr ? '' : (mc.online === mc.total && mc.total ? 'up' : mc.unchecked > 0 ? '' : 'down')}">${!config.serverAddr ? '配置服务器后自动检测' : !mc.total ? '暂无代理' : mc.online === mc.total ? '全部在线' : mc.unchecked > 0 && mc.unhealthy === 0 ? `${mc.unchecked} 条待检测` : `${mc.total - mc.online} 条未通过连通性检查`}</span></div>
+          <div class="metric-foot"><span class="${!(multiConn ? mc.total || config.serverAddr : config.serverAddr) ? '' : (mc.online === mc.total && mc.total ? 'up' : mc.unchecked > 0 ? '' : 'down')}">${!(multiConn ? mc.total || config.serverAddr : config.serverAddr) ? '配置服务器后自动检测' : !mc.total ? '暂无代理' : mc.online === mc.total ? '全部在线' : mc.unchecked > 0 && mc.unhealthy === 0 ? `${mc.unchecked} 条待检测` : `${mc.total - mc.online} 条未通过连通性检查`}</span></div>
         </div>
         <div class="card metric">
           <div class="metric-top"><span class="metric-label">${term(`连通性异常${metricScope}`, '三层（本地服务 → 隧道 → 公网）中至少一层没通的映射数；点击可看是哪条、哪一层。')}</span><span class="metric-icon">${icon('cpu')}</span></div>
-          <div class="metric-value">${config.serverAddr ? esc((mc.unhealthy || 0) + (mc.path404 || 0)) : '—'}</div>
-          <div class="metric-foot"><span class="${!config.serverAddr ? '' : (mc.unhealthy ? 'down' : (mc.path404 || mc.startExcluded ? 'down' : mc.unchecked > 0 ? '' : 'up'))}">${!config.serverAddr ? '尚未开始检测' : mc.unhealthy ? layerFailText(counts) : mc.path404 ? `${mc.path404} 条路径 404（隧道通，改访问路径即可）` : mc.startExcluded ? `${mc.startExcluded} 个被 start 列表排除（frpc 不会启动它们）` : mc.unchecked > 0 ? `${mc.unchecked} 条还没测完` : '全部代理三层全通（本地 → 隧道 → 公网）'}</span></div>
+          <div class="metric-value">${(multiConn ? mc.total || config.serverAddr : config.serverAddr) ? esc((mc.unhealthy || 0) + (mc.path404 || 0)) : '—'}</div>
+          <div class="metric-foot"><span class="${!(multiConn ? mc.total || config.serverAddr : config.serverAddr) ? '' : (mc.unhealthy ? 'down' : (mc.path404 || mc.startExcluded ? 'down' : mc.unchecked > 0 ? '' : 'up'))}">${!(multiConn ? mc.total || config.serverAddr : config.serverAddr) ? '尚未开始检测' : mc.unhealthy ? layerFailText(mc) : mc.path404 ? `${mc.path404} 条路径 404（隧道通，改访问路径即可）` : mc.startExcluded ? `${mc.startExcluded} 个被 start 列表排除（frpc 不会启动它们）` : mc.unchecked > 0 ? `${mc.unchecked} 条还没测完` : '全部代理三层全通（本地 → 隧道 → 公网）'}</span></div>
         </div>
       </section>
 
@@ -3938,7 +3943,7 @@ async function autoConnectActiveProfile() {
   if (S.server.connected && String(S.server.host || '').toLowerCase() === targetHost.toLowerCase() && Number(S.server.port || 22) === targetPort) {
     return;
   }
-  const hasSaved = !!(S.server.savedCredential || (connNow && connNow.hasSecret) || (active && active.hasPassword));
+  const hasSaved = !!(S.server.savedCredential || (connNow && connNow.hasPassword) || (active && active.hasPassword));
   if (!hasSaved) return;
   if (S.server.autoConnecting || S.server.connecting) return;
 
@@ -4375,7 +4380,7 @@ function connectedFormMarkup() {
   const defaultUser = (connNow && connNow.username) || (active && active.username) || saved.username || 'root';
   const defaultPort = (connNow && connNow.port) || (active && active.port) || saved.port || 22;
   const busyNow = !!(s.switching || s.connecting || s.autoConnecting);
-  const hasSavedCred = !!(s.savedCredential || (connNow && connNow.hasSecret));
+  const hasSavedCred = !!(s.savedCredential || (connNow && connNow.hasPassword));
   return `
     <div class="view">
       <div class="page-head">
@@ -4471,7 +4476,7 @@ async function connectServer(btn, options = undefined) {
   const username = String((form && form.querySelector('[name="username"]') ? form.querySelector('[name="username"]').value : '') || (connNow && connNow.username) || (S.server.saved && S.server.saved.username) || 'root').trim();
   const password = form && form.querySelector('[name="password"]') ? form.querySelector('[name="password"]').value : '';
   const remember = form && form.querySelector('[name="remember"]') ? form.querySelector('[name="remember"]').checked : true;
-  const hasSavedCred = !!(S.server.savedCredential || (connNow && connNow.hasSecret));
+  const hasSavedCred = !!(S.server.savedCredential || (connNow && connNow.hasPassword));
   if (!host) return toast('error', '请输入服务器 IP 或域名');
   if (!username) return toast('error', '请输入 SSH 用户名');
   if (!Number.isInteger(port) || port < 1 || port > 65535) return toast('error', 'SSH 端口无效');
@@ -4914,6 +4919,12 @@ async function disconnectServer() {
     applyServerState(res.data, seq);
     S.server.wizard = null;
     S.server.logs = '';
+    S.server.nginx = null;
+    S.server.nginxReady = false;
+    S.server.nginxHealth = null;
+    S.server.firewall = null;
+    S.server.firewallReady = false;
+    S.server.confView = null;
     renderServer(true);
     toast('info', '已断开服务器连接');
   } else toastResult(res);
@@ -6233,7 +6244,7 @@ async function switchActiveConnection(id, { openServerView = false } = {}) {
     const nextConn = activeConnectionInfo();
     const canAuto = !S.server.connected
       && !!(nextConn && nextConn.host)
-      && !!(S.server.savedCredential || (nextConn && nextConn.hasSecret));
+      && !!(S.server.savedCredential || (nextConn && nextConn.hasPassword));
     if (canAuto) {
       autoConnectActiveProfile().catch(() => {});
     } else {
@@ -6567,7 +6578,9 @@ async function handleAction(act, dataset, btn) {
           toast('success', '服务器状态已刷新');
           renderServer(true);
           await loadServerLogs();
+          if (S.certs && S.certs.server) S.certs.server.loaded = false;
           await loadServerNginx(true);
+          loadServerFirewall(true).catch(() => {});
         });
         break;
       }
@@ -6610,7 +6623,9 @@ async function handleAction(act, dataset, btn) {
             if (res.data && res.data.health) S.server.nginxHealth = res.data.health;
             S.server.confView = null;
             toast('success', '已注释掉悬空引用', res.data.backup ? `备份：${res.data.backup}` : '');
-            await loadServerNginx(true);
+            if (S.certs && S.certs.server) S.certs.server.loaded = false;
+          await loadServerNginx(true);
+          loadServerFirewall(true).catch(() => {});
           } else {
             toastResult(res);
           }
@@ -6639,7 +6654,9 @@ async function handleAction(act, dataset, btn) {
           if (res && res.ok) {
             if (res.data && res.data.health) S.server.nginxHealth = res.data.health;
             toast('success', '已修复 nginx 配置', res.data.note || '');
-            await loadServerNginx(true);
+            if (S.certs && S.certs.server) S.certs.server.loaded = false;
+          await loadServerNginx(true);
+          loadServerFirewall(true).catch(() => {});
           } else {
             toastResult(res);
           }
@@ -6677,7 +6694,9 @@ async function handleAction(act, dataset, btn) {
               ? `已配置 ${doms.length} 个域名，注意 DNS 解析：${warns[0]}`
               : (doms.length ? `已自动托管：${doms.join('、')} → 127.0.0.1:${res.data.frpsHttpPort || 8080}` : 'Caddy 已就绪，添加域名代理后点「同步当前代理域名」即可自动出证'),
           );
+          if (S.certs && S.certs.server) S.certs.server.loaded = false;
           await loadServerNginx(true);
+          loadServerFirewall(true).catch(() => {});
         } finally {
           S.server.nginxBusy = false;
           renderServer(true);
@@ -6700,7 +6719,9 @@ async function handleAction(act, dataset, btn) {
               ? `已同步 ${doms.length} 个域名，注意 DNS 解析：${warns[0]}`
               : (doms.length ? `当前托管：${doms.join('、')}` : '当前服务器暂无非通配符域名代理'),
           );
+          if (S.certs && S.certs.server) S.certs.server.loaded = false;
           await loadServerNginx(true);
+          loadServerFirewall(true).catch(() => {});
         } finally {
           S.server.nginxBusy = false;
           renderServer(true);
@@ -6720,7 +6741,9 @@ async function handleAction(act, dataset, btn) {
           } else {
             toast('info', '已关闭外部网关标记', '域名地址将按 frps 端口展示');
           }
+          if (S.certs && S.certs.server) S.certs.server.loaded = false;
           await loadServerNginx(true);
+          loadServerFirewall(true).catch(() => {});
         } finally {
           S.server.nginxBusy = false;
           renderServer(true);
@@ -7196,7 +7219,8 @@ async function handleAction(act, dataset, btn) {
         break;
       }
       case 'proxyform.suggest': {
-        const res = await FRP.suggestPort($('#pf-type') ? $('#pf-type').value : 'tcp');
+        const targetConnId = ($('#pf-target') ? $('#pf-target').value : '') || '';
+        const res = await FRP.suggestPort($('#pf-type') ? $('#pf-type').value : 'tcp', targetConnId);
         const input = $('#pf-remote');
         if (res && res.ok && res.data.port) {
           if (input) input.value = res.data.port;
@@ -8143,19 +8167,20 @@ function setProxyFormType(type) {
   const hidden = $('#pf-type');
   if (hidden) hidden.value = type;
   $$('#pf-types [data-type]').forEach((btn) => btn.classList.toggle('active', btn.dataset.type === type));
-  const needsRemote = type === 'tcp' || type === 'udp' || type === 'tcpmux';
-  const domainType = type === 'http' || type === 'https';
+  const needsRemote = type === 'tcp' || type === 'udp';
+  const domainType = type === 'http' || type === 'https' || type === 'tcpmux';
+  const pluginAllowed = type === 'http' || type === 'https';
   const remoteField = $('#pf-remote-field');
   const domainField = $('#pf-domain-field');
   const pluginField = $('#pf-plugin-field');
   const openPathField = $('#pf-openpath-field');
   if (remoteField) remoteField.classList.toggle('hidden', !needsRemote);
   if (domainField) domainField.classList.toggle('hidden', !domainType);
-  if (pluginField) pluginField.classList.toggle('hidden', !domainType);
-  /* 访问路径只对能被浏览器打开的类型有意义：udp/sudp/stcp/xtcp 没有可访问的 URL。 */
-  if (openPathField) openPathField.classList.toggle('hidden', ['udp', 'sudp', 'stcp', 'xtcp'].includes(type));
-  // 切到 tcp/udp 时，插件字段一起收起；再切回 http/https 时按当前插件类型恢复显示
-  if (!domainType) setProxyPluginFields('');
+  if (pluginField) pluginField.classList.toggle('hidden', !pluginAllowed);
+  /* 访问路径只对能被浏览器打开的类型有意义：udp/sudp/stcp/xtcp/tcpmux 没有可访问的 URL。 */
+  if (openPathField) openPathField.classList.toggle('hidden', ['udp', 'sudp', 'stcp', 'xtcp', 'tcpmux'].includes(type));
+  // 切到非 http/https 时，插件字段一起收起；再切回 http/https 时按当前插件类型恢复显示
+  if (!pluginAllowed) setProxyPluginFields('');
   else refreshProxyPluginFields();
   const remoteInput = $('#pf-remote');
   if (needsRemote && remoteInput && !remoteInput.value) suggestRemotePort(type);
@@ -8327,10 +8352,10 @@ async function submitProxyForm(form, mode) {
   if (!name) return showError('请填写代理名称');
   if (!/^[A-Za-z0-9_.-]+$/.test(name)) return showError('名称建议只包含字母、数字、点、下划线或短横线');
   if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) return showError('本地端口必须是 1 - 65535 的整数');
-  const needsRemote = type === 'tcp' || type === 'udp' || type === 'tcpmux';
-  const domainType = type === 'http' || type === 'https';
+  const needsRemote = type === 'tcp' || type === 'udp';
+  const domainType = type === 'http' || type === 'https' || type === 'tcpmux';
   if (needsRemote && (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535)) return showError('公网端口必须是 1 - 65535 的整数');
-  if (domainType && !domains.trim()) return showError('HTTP/HTTPS 类型需要填写自定义域名');
+  if (domainType && !domains.trim()) return showError('HTTP / HTTPS / TCPMUX 类型需要填写自定义域名');
   if (pluginType && !pluginCrtPath) return showError('使用 https2http / https2https 需要填写证书文件（crtPath）');
   if (pluginType && !pluginKeyPath) return showError('使用 https2http / https2https 需要填写私钥文件（keyPath）');
 
@@ -8341,8 +8366,8 @@ async function submitProxyForm(form, mode) {
     useCompression,
     useEncryption,
     /* 访问路径只存在我们这边（frpc.toml 不认），主进程按代理名记进 settings。
-     * udp/stcp/xtcp 没有可访问的 URL，填了也没意义，直接丢掉。 */
-    openPath: ['udp', 'sudp', 'stcp', 'xtcp'].includes(type) ? '' : openPathRaw,
+     * udp/stcp/xtcp/tcpmux 没有可访问的 URL，填了也没意义，直接丢掉。 */
+    openPath: ['udp', 'sudp', 'stcp', 'xtcp', 'tcpmux'].includes(type) ? '' : openPathRaw,
   };
   if (pluginType) {
     input.plugin = {
@@ -8985,7 +9010,11 @@ async function boot() {
       if (step === 'done' && payload.ok === false) failSwitchProgress();
     });
     FRP.on('logs:append', (lines) => appendLogs(lines));
-    FRP.on('logs:reset', ({ lines } = {}) => { S.logs = lines || []; if (S.view === 'logs') renderLogs(true); });
+    FRP.on('logs:reset', ({ lines } = {}) => {
+      S.logs = lines || [];
+      if (S.view === 'logs' && S.logSource === 'local') renderLogs(true);
+      else if (S.view === 'overview') refreshMiniLog();
+    });
     FRP.on('update:status', (payload) => {
       if (!payload) return;
       S.update = payload;

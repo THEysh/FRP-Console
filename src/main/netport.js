@@ -135,7 +135,7 @@ async function listListeners() {
     const port = Number(portMatch[1]);
     if (!port) continue;
     const pid = Number(parts[4]) || 0;
-    const host = local.slice(0, local.length - String(port).length - 1);
+    const host = local.slice(0, local.length - String(port).length - 1).replace(/^\[|\]$/g, '');
     if (!entries.has(port)) {
       entries.set(port, { port, hosts: new Set(), pid });
     }

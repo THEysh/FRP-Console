@@ -314,9 +314,17 @@ class AcmeManager {
     } catch (e) {
       return { ok: false, error: `证书无法解析：${(e && e.message) || e}` };
     }
-    const domains = (Array.isArray(info.domains) && info.domains.length ? info.domains : [primary])
+    const rawDomains = [];
+    if (info && info.domains) {
+      if (Array.isArray(info.domains)) rawDomains.push(...info.domains);
+      else {
+        if (info.domains.commonName) rawDomains.push(info.domains.commonName);
+        if (Array.isArray(info.domains.altNames)) rawDomains.push(...info.domains.altNames);
+      }
+    }
+    const domains = Array.from(new Set((rawDomains.length ? rawDomains : [primary])
       .map((d) => String(d || '').trim().toLowerCase())
-      .filter(Boolean);
+      .filter(Boolean)));
     const folder = certFolder(primary);
     const dir = path.join(this.certsDir, folder);
     ensureDir(dir);

@@ -299,6 +299,9 @@ let serverInspecting = false;
 function bumpSessionEpoch() {
   sessionEpoch += 1;
   serverInspecting = false;
+  lastNginxState = null;
+  nginxHealthCache = null;
+  serverConfigStamp = '';
   return sessionEpoch;
 }
 
@@ -1371,11 +1374,11 @@ function refreshTray() {
     }
   }
 
-  // 面板开着的时候状态还会变（隧道起来、在线数变化），直接推一份新的进去，
-  // 不用关掉重开；重建 12 行 DOM 比维护签名便宜，也不会漏字段。
-  const spec = trayMenuSpec(runtime);
-  trayActions = spec.actions;
+  // 面板开着的时候状态还会变（隧道起来、在线数变化），直接推一份新的进去；
+  // 面板关闭时不必要每 3 秒重建完整菜单与重算多连接摘要，省去大量同步 statSync。
   if (trayPanel && trayPanel.isOpen()) {
+    const spec = trayMenuSpec(runtime);
+    trayActions = spec.actions;
     trayPanel.refresh(panelModel(spec)).catch(() => {});
   }
 }
@@ -1450,7 +1453,8 @@ function createWindow() {
     if (!settings.startMinimized || !canHideToTray()) win.show();
   });
 
-  const persistBounds = () => {
+  let boundsTimer = null;
+  const persistBoundsNow = () => {
     if (!win || win.isDestroyed()) return;
     if (!win.isMaximized() && !win.isMinimized()) {
       const b = win.getBounds();
@@ -1458,8 +1462,22 @@ function createWindow() {
       settings.windowBounds = b;
     }
   };
+  const persistBounds = () => {
+    if (boundsTimer) clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(() => {
+      boundsTimer = null;
+      persistBoundsNow();
+    }, 400);
+  };
   win.on('resize', persistBounds);
   win.on('move', persistBounds);
+  win.on('close', () => {
+    if (boundsTimer) {
+      clearTimeout(boundsTimer);
+      boundsTimer = null;
+      persistBoundsNow();
+    }
+  });
 
   win.on('maximize', () => send('window:maximized', true));
   win.on('unmaximize', () => send('window:maximized', false));
@@ -1720,7 +1738,7 @@ function logFor(connId) {
       if (settings && id === settings.activeConnectionId) send('logs:append', lines);
     });
     f.on('reset', () => {
-      if (settings && id === settings.activeConnectionId) send('logs:reset', { lines: f.recent(300) });
+      if (settings && id === settings.activeConnectionId) send('logs:reset', { lines: f.recent(logBufferLimit()) });
     });
     multiConnection.followers.set(id, f);
     const mm = managersMap().get(id);
@@ -2135,8 +2153,25 @@ function connectionSummary(conn) {
         foreign: snap.foreign,
         pid: snap.pid,
         proxyCount: (snap.proxies || []).length,
+        apiError: snap.apiError || '',
+        reconnect: (() => {
+          const g = multiConnection && multiConnection.guards ? multiConnection.guards.get(conn.id) : null;
+          return g ? g.view() : null;
+        })(),
       }
-      : { mode: 'stopped', running: false, connected: false, foreign: false, pid: null, proxyCount: 0 },
+      : {
+        mode: 'stopped',
+        running: false,
+        connected: false,
+        foreign: false,
+        pid: null,
+        proxyCount: 0,
+        apiError: '',
+        reconnect: (() => {
+          const g = multiConnection && multiConnection.guards ? multiConnection.guards.get(conn.id) : null;
+          return g ? g.view() : null;
+        })(),
+      },
   };
 }
 
@@ -2318,16 +2353,17 @@ function proxyOpenPath(name, connId) {
 }
 
 function setProxyOpenPath(name, value, connId) {
-  /* 存的时候也过一遍类型闸：proxy:save 是唯一入口，但历史数据、以后的批量导入都可能
-   * 绕过它 —— 类型不允许就顺手把这条记录删掉，别让它留成下一次改类型的定时炸弹。 */
-  const existing = model && (model.proxies || []).find((p) => p.name === name);
+  /* 存的时候也过一遍类型闸：按目标 connId 对应的模型检查类型，避免非当前连接被全局 model 同名代理误判。 */
+  const targetConn = connId && connId !== (settings && settings.activeConnectionId) ? connectionById(connId) : null;
+  const targetModel = targetConn ? connectionModel(targetConn) : model;
+  const existing = targetModel && (targetModel.proxies || []).find((p) => p.name === name);
   const clean = existing && !openPathAllowedForType(existing.type) ? '' : normalizeOpenPath(value);
   const map = { ...((settings && settings.proxyOpenPaths) || {}) };
   const key = openPathKey(name, connId);
   if (clean) map[key] = clean;
   else delete map[key];
-  /* 老的裸名键一并清掉，否则「改成空」之后读老键还会把它读回来 */
-  delete map[name];
+  /* 只有当前连接才清理历史裸名键，避免误删其它连接尚未迁移的同名裸键 */
+  if (!targetConn) delete map[name];
   settings = settingsModule.save({ proxyOpenPaths: map });
   return clean;
 }
@@ -2359,7 +2395,15 @@ function pruneProxyOpenPaths() {
   let changed = false;
   for (const key of Object.keys(map)) {
     if (key.includes('::')) {
-      const { connectionId } = connectionsModule.splitKey(key);
+      const { connectionId, name: proxyName } = connectionsModule.splitKey(key);
+      if (connectionId === activeId) {
+        const hit = (model.proxies || []).find((p) => p.name === proxyName);
+        if (!hit || !openPathAllowedForType(hit.type)) {
+          delete map[key];
+          changed = true;
+        }
+        continue;
+      }
       if (connIds.has(connectionId)) continue;
       delete map[key];
       changed = true;
@@ -2424,6 +2468,29 @@ function adminWeakness() {
 /* 代理页要「一眼看全所有服务器」：把每条启用连接里的代理拍平成一个列表。
  * 非当前连接的 vhost / nginx 事实属于服务器侧（要 SSH 才有），这里按该连接自己的
  * 配置 + 通用默认值算地址；想要精确值仍然是切到那条连接看服务器页。 */
+function vhostOptsForConnection(conn, isCur) {
+  if (isCur) {
+    return {
+      ...settings,
+      ...boundVhostPorts(),
+      subDomainHost: sessionSubDomainHost(),
+      nginxProxyEnabled: yModeEnabled(),
+    };
+  }
+  const prof = (conn && conn.serverId ? findServerProfile(conn.serverId) : null)
+    || (conn && conn.host ? findServerProfileByKey({ host: conn.host, port: Number(conn.port) || 22 }) : null)
+    || null;
+  const isSessionHost = !!(serverSession.connected && serverSession.host && conn && conn.host
+    && String(serverSession.host).toLowerCase() === String(conn.host).toLowerCase());
+  return {
+    ...settings,
+    vhostHttpPort: (prof && Number(prof.vhostHttpPort)) || settings.vhostHttpPort || 80,
+    vhostHttpsPort: (prof && Number(prof.vhostHttpsPort)) || settings.vhostHttpsPort || 443,
+    subDomainHost: isSessionHost ? sessionSubDomainHost() : '',
+    nginxProxyEnabled: !!(prof && (prof.nginxProxyEnabled || prof.externalGateway)),
+  };
+}
+
 function allConnectionProxies() {
   const out = [];
   if (!settings || !Array.isArray(settings.connections) || !settings.connections.length) return out;
@@ -2431,18 +2498,20 @@ function allConnectionProxies() {
     if (!conn || !conn.enabled) continue;
     const isCur = conn.id === settings.activeConnectionId;
     let m = null;
-    try { m = connectionModel(conn); } catch { m = null; }
+    try { m = isCur ? model : connectionModel(conn); } catch { m = null; }
     if (!m) continue;
     const mm = managersMap().get(conn.id);
     const snap = mm && mm.snapshot ? mm.snapshot() : null;
     const live = !!(snap && snap.connected);
+    const vhostOpts = vhostOptsForConnection(conn, isCur);
+    const startNames = configModule.startNamesOf(m);
     for (const proxy of (m.proxies || [])) {
       const st = live && mm.proxyStatus ? mm.proxyStatus.get(proxy.name) || null : null;
       const health = healthCache.get(connectionsModule.keyOf(conn.id, proxy.name)) || null;
       const openPath = proxyOpenPath(proxy.name, conn.id);
       let publicAddress = '';
       try {
-        publicAddress = configModule.publicAddressFor(m, proxy, { ...settings, nginxProxyEnabled: false, subDomainHost: '' });
+        publicAddress = configModule.publicAddressFor(m, proxy, vhostOpts);
       } catch { publicAddress = ''; }
       const openUrl = (() => {
         const ty = String(proxy.type || '').toLowerCase();
@@ -2459,7 +2528,7 @@ function allConnectionProxies() {
         status: st && st.status ? st.status : (live ? 'pending' : 'unknown'),
         statusError: (st && st.err) || '',
         health,
-        startExcluded: false,
+        startExcluded: startNames.length > 0 && !startNames.includes(proxy.name),
         connectionId: conn.id,
         connectionName: conn.name || conn.id,
         connectionAddr: String(m.serverAddr || ''),
@@ -2915,13 +2984,19 @@ async function tick({ force = false } = {}) {
         }
       }
     }
-    if (!healthBusy && !foreignNow && Date.now() - (tick.lastHealth || 0) > 14000 && model && model.proxies.length) {
-      tick.lastHealth = Date.now();
-      healthBusy = true;
+    const hasAnyProxies = !!(model && model.proxies && model.proxies.length)
+      || (settings && Array.isArray(settings.connections) && settings.connections.some((c) => {
+        if (!c || !c.enabled) return false;
+        const mm = managersMap().get(c.id);
+        const snap = mm ? mm.snapshot() : null;
+        if (!snap || !snap.connected || snap.foreign) return false;
+        const m = c.id === settings.activeConnectionId ? model : connectionModel(c);
+        return !!(m && m.proxies && m.proxies.length);
+      }));
+    if (!healthBusy && Date.now() - (tick.lastHealth || 0) > 14000 && hasAnyProxies) {
       checkHealth()
         .catch(() => {})
         .finally(() => {
-          healthBusy = false;
           pushState();
         });
     }
@@ -2966,7 +3041,7 @@ function isIpLike(text) {
  * v1.2.58 起不再只问本机解析器：同时查两个公共 DoH（1.1.1.1 / 8.8.8.8）+ 本机 + 权威 NS，
  * 交叉给结论。原因见 src/main/dnscheck.js 头部注释（本机 DNS 超时 + NXDOMAIN 负缓存
  * 会让「刚加完记录」的域名报「未解析」，误导用户以为 CF 没配好）。 */
-async function resolveDomainInfo(domain) {
+async function resolveDomainInfo(domain, serverAddrOpt = '') {
   const clean = String(domain || '').trim().toLowerCase();
   if (!clean) return { resolved: [], pointsToServer: false, error: '缺少域名', sources: [] };
   /* customDomains 里可以直接写 IP（frp 按 Host 匹配，浏览器也能用 http://1.2.3.4 访问）。
@@ -2986,7 +3061,7 @@ async function resolveDomainInfo(domain) {
       checkedAt: Date.now(),
     };
   }
-  const server = String((model && model.serverAddr) || '').trim().toLowerCase();
+  const server = String(serverAddrOpt || (model && model.serverAddr) || '').trim().toLowerCase();
   try {
     const info = await dnsCheck.resolveName(clean);
     const judge = dnsCheck.judgeResolution({ sources: info.sources, serverAddr: server, name: clean });
@@ -3149,14 +3224,10 @@ async function checkProxyHealth(p, ctx) {
     return [p.name, { ok: true, reason: null, ms: (local.ms || 0) + (server.ms || 0), error: null, layers, at }];
   }
   let pub;
-  // vhost 端口是 frps 侧的配置。按「隧道绑定的那台服务器」解析（boundVhostPorts）：
-  // 优先 SSH 正连着的实时 summary，其次绑定档案里存的，最后才是全局兜底。
-  const vhostOpts = {
+  const vhostOpts = ctx.vhostOpts || {
     ...settings,
     ...boundVhostPorts(),
     subDomainHost: sessionSubDomainHost(),
-    // settings 里的全局 nginxProxyEnabled 是「最后一次连过的服务器」的事实（兼容字段），
-    // 探测必须按隧道绑定档案解析，否则切档案后 http 代理会按错的服务器探测 443。
     nginxProxyEnabled: yModeEnabled(),
   };
   /* 域名解析先查：界面要展示 DNS 层，兜底探测也要用它当前提——
@@ -3166,7 +3237,7 @@ async function checkProxyHealth(p, ctx) {
   if (type === 'http' || type === 'https') {
     const domainForDns = configModule.firstDomainOf(p);
     if (domainForDns) {
-      dnsInfo = await resolveDomainInfo(domainForDns);
+      dnsInfo = await resolveDomainInfo(domainForDns, m.serverAddr);
       layers.dns = { ok: dnsInfo.resolved.length > 0, skipped: false, resolved: dnsInfo.resolved, pointsToServer: dnsInfo.pointsToServer, error: dnsInfo.error };
     }
   }
@@ -3418,8 +3489,13 @@ async function checkConnectionHealth(connId, connModel, mm) {
     ...p,
     openPath: proxyOpenPath(p.name, connId),
   }));
-  /* 把这条连接自己的 model 交给 checkProxyHealth：它要用它探公网端口、拼提示。 */
-  const ctx = { serverAddr: connModel.serverAddr, mm, model: connModel };
+  /* 把这条连接自己的 model 与网关参数交给 checkProxyHealth：避免多连接串用当前连接的端口与方案 Y。 */
+  const ctx = {
+    serverAddr: connModel.serverAddr,
+    mm,
+    model: connModel,
+    vhostOpts: vhostOptsForConnection(connectionById(connId), isActive),
+  };
   let serverCheck = null;
   ctx.serverCheck = () => {
     if (!serverCheck) serverCheck = tcpCheck(ctx.serverAddr, Number(connModel.serverPort), 2500);
@@ -3466,21 +3542,31 @@ async function checkConnectionHealth(connId, connModel, mm) {
  * 串行跑（而不是 Promise.all）：SSH/本机探测都是 IO，串行能让总耗时可控，
  * 也避免几十条代理同时打满连接数。 */
 async function checkHealth() {
-  const list = (settings && settings.connections) || [];
-  const activeId = settings ? settings.activeConnectionId : '';
-  if (!list.length) {
-    // 还没迁移出连接（理论上 bootstrap 之后不会发生）：退回单连接行为
-    await checkConnectionHealth(activeId || '', model, manager);
-    return;
-  }
-  for (const conn of list) {
-    const isActive = conn.id === activeId;
-    const mm = managersMap().get(conn.id);
-    const connModel = isActive ? model : connectionModel(conn);
-    /* 未启动的连接不必探测：manager 为 undefined 时 checkConnectionHealth 会清掉它的缓存。 */
-    await checkConnectionHealth(conn.id, connModel, mm).catch((e) => {
-      if (process.env.FRP_CONSOLE_DEBUG) console.warn('[health] 连接检查失败', conn.id, e && e.message);
-    });
+  if (healthBusy) return;
+  healthBusy = true;
+  tick.lastHealth = Date.now();
+  try {
+    const list = (settings && settings.connections) || [];
+    const activeId = settings ? settings.activeConnectionId : '';
+    if (!list.length) {
+      // 还没迁移出连接（理论上 bootstrap 之后不会发生）：退回单连接行为
+      await checkConnectionHealth(activeId || '', model, manager);
+      return;
+    }
+    for (const conn of list) {
+      const isActive = conn.id === activeId;
+      const mm = managersMap().get(conn.id);
+      const snap = mm ? mm.snapshot() : null;
+      if (snap && snap.foreign) continue;
+      const connModel = isActive ? model : connectionModel(conn);
+      /* 未启动的连接不必探测：manager 为 undefined 时 checkConnectionHealth 会清掉它的缓存。 */
+      await checkConnectionHealth(conn.id, connModel, mm).catch((e) => {
+        if (process.env.FRP_CONSOLE_DEBUG) console.warn('[health] 连接检查失败', conn.id, e && e.message);
+      });
+    }
+  } finally {
+    healthBusy = false;
+    tick.lastHealth = Date.now();
   }
 }
 
@@ -3813,16 +3899,16 @@ function registerIpc() {
     if (clean.pollIntervalMs !== undefined) clean.pollIntervalMs = Math.min(30000, Math.max(1000, Number(clean.pollIntervalMs) || 3000));
     /* 端口类字段以前是「静默夹取」：填 70000 会变成 65535、填 0 会变回默认值，界面不吭声，
      * 用户以为自己设成了 70000（或以为填 0 能关掉管理接口）。现在越界直接拒绝保存。 */
-    for (const [key, label, fallback] of [
-      ['adminPort', '管理 API 端口', 7400],
-      ['vhostHttpPort', 'frps 的 HTTP 端口', 80],
-      ['vhostHttpsPort', 'frps 的 HTTPS 端口', 443],
+    for (const [key, label, fallback, minPort] of [
+      ['adminPort', '管理 API 端口', 7400, 1024],
+      ['vhostHttpPort', 'frps 的 HTTP 端口', 80, 1],
+      ['vhostHttpsPort', 'frps 的 HTTPS 端口', 443, 1],
     ]) {
       if (clean[key] === undefined) continue;
       if (clean[key] === null || clean[key] === '') { clean[key] = fallback; continue; }
       const n = Number(clean[key]);
-      if (!Number.isInteger(n) || n < 1 || n > 65535) {
-        return fail(`${label}必须是 1 - 65535 的整数，收到「${clean[key]}」`);
+      if (!Number.isInteger(n) || n < minPort || n > 65535) {
+        return fail(`${label}必须是 ${minPort} - 65535 的整数，收到「${clean[key]}」`);
       }
       clean[key] = n;
     }
@@ -4720,7 +4806,11 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       patch.logPath = path.join(path.dirname(wanted), 'frpc.log');
     }
     if (payload.adminPort !== undefined) {
-      const port = connectionsModule.clampPort(payload.adminPort);
+      const rawPort = Number(payload.adminPort);
+      if (!Number.isInteger(rawPort) || rawPort < 1024 || rawPort > 65535) {
+        return fail(`管理端口必须是 1024 - 65535 的整数，收到「${payload.adminPort}」`);
+      }
+      const port = rawPort;
       const clash = (settings.connections || []).some((item) => item.id !== conn.id && Number(item.adminPort) === port);
       if (clash) return fail(`管理端口 ${port} 已经被另一条连接占用（每条连接必须用不同端口）`);
       patch.adminPort = port;
@@ -4829,9 +4919,11 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     const matchedProfile = conn.host
       ? findServerProfileByKey({ host: conn.host, port: Number(conn.port) || 22 })
       : null;
+    const nextProfileId = matchedProfile ? matchedProfile.id : (conn.serverId || '');
     settings = settingsModule.save({
       activeConnectionId: conn.id,
-      activeServerId: matchedProfile ? matchedProfile.id : (conn.serverId || ''),
+      activeServerId: nextProfileId,
+      clientServerId: nextProfileId,
       configPath: conn.configPath,
       adminPort: Number(conn.adminPort) || settings.adminPort,
       logPath: conn.logPath || settingsModule.logPathFromConfig(connectionModel(conn), conn.configPath) || '',
@@ -4843,7 +4935,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
      * 不碰任何进程，也不清其它连接的健康窗口与日志缓冲。 */
     setActiveManager(conn.id);
     updateLogFile();
-    send('logs:reset', { lines: activeFollower().recent(300) });
+    send('logs:reset', { lines: activeFollower().recent(logBufferLimit()) });
     /* 不阻塞切换响应：异步刷新新 manager 状态，界面 0 等待先完成切换。 */
     if (manager) manager.refresh().then(() => pushState()).catch(() => {});
     const nextState = buildState();
@@ -4993,8 +5085,9 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
      * 公网地址要不要带内网端口（8080/8443）。优先复用 inspect() 单次脚本预取的结果。 */
     try {
       const proxyConfigured = cache ? !!cache.nginxProxy : await serverSession.nginxProxyConfigured();
-      // 状态是「这台服务器」的：写进对应档案，而不是全局开关。
-      setProfileNginxProxy(profileForSession(serverSession).id, proxyConfigured);
+      const prof = profileForSession(serverSession);
+      // 保留外部网关共存标记，不把 externalGateway / managed-caddy 覆写回 false
+      setProfileNginxProxy(prof.id, proxyConfigured || !!(prof && prof.externalGateway));
     } catch { /* nginx 检测失败不影响主流程 */ }
     if (serverConfig.summary) {
       applyPortStatus(serverSession.info, serverConfig.summary);
@@ -5096,7 +5189,10 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     /* frps.toml 被外部改过？（改 bindPort、加 allowPorts 之类）
      * 客户端 frpc.toml 有 checkExternalConfig，服务器侧一直没对应机制，
      * 结果界面上的配置摘要会一直是连接时那份旧值。 */
-    const stamp = await serverSession.fileStamp(serverSession.configPath || inspected.configPath || '');
+    const cachedStamp = serverSession._inspectCache && serverSession._inspectCache.configPath === (serverSession.configPath || inspected.configPath || '')
+      ? serverSession._inspectCache.configStamp
+      : '';
+    const stamp = cachedStamp || await serverSession.fileStamp(serverSession.configPath || inspected.configPath || '');
     if (epoch !== sessionEpoch) return staleFail();
     let drifted = false;
     /* 文件之前是有的（serverConfigStamp 非空），现在读不到指纹 = 被删掉或改名了。
@@ -5745,6 +5841,9 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
         });
       }
       const sync = await syncCertToServerNginx(cert, cert.remoteOnly ? { force: true } : {});
+      if (!sync || !sync.ok) {
+        return fail((sync && sync.error) || '配置 nginx 反代失败', { installed: detect.installed, running: detect.running, ...(sync || {}) });
+      }
       return ok({ installed: detect.installed, running: detect.running, ...sync });
     } catch (e) {
       return fail(String((e && e.message) || e));
@@ -5871,6 +5970,8 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       if (!written.ok) return fail(written.error || '写入 Caddy 配置失败');
       const prof = profileForSession(serverSession);
       setProfileNginxProxy(prof.id, true);
+      invalidateNginxCachesForHost(serverSession.host);
+      invalidateCertScanCache(serverSession.host, serverSession.port);
       const dnsWarnings = await checkCaddyDnsWarnings(written.domains || []);
       pushState();
       return ok({
@@ -5897,6 +5998,8 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       const routes = collectCaddyRoutesForSession(frpsHttpPort);
       const written = await serverSession.writeCaddyRoutes(routes);
       if (!written.ok) return fail(written.error || '同步 Caddy 配置失败');
+      invalidateNginxCachesForHost(serverSession.host);
+      invalidateCertScanCache(serverSession.host, serverSession.port);
       const dnsWarnings = await checkCaddyDnsWarnings(written.domains || []);
       return ok({
         domains: written.domains || [],
@@ -5931,6 +6034,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       ];
       const kill = await serverSession.killPids(pids);
       await new Promise((r) => setTimeout(r, 800));
+      invalidateNginxCachesForHost(serverSession.host);
       const after = await serverSession.detectNginx();
       return ok({ killed: kill.killed, note: kill.note, after });
     } catch (e) {
@@ -5964,7 +6068,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       const paths = Array.isArray(payload && payload.paths) ? payload.paths : [];
       const repair = await serverSession.repairNginxCertRefs({ paths });
       if (!repair.ok) return fail(repair.error || '修复失败');
-      nginxHealthCache = null;
+      invalidateNginxCachesForHost(serverSession.host);
       /* 没有 frp-console.conf 时会话层已经处理；缓存清掉让界面重新体检一次 */
       const health = await serverSession.checkNginxHealth().catch(() => null);
       if (health && health.ok) nginxHealthCache = { at: Date.now(), host: serverSession.host, data: health };
@@ -5998,7 +6102,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
         paths: (payload && payload.paths) || [],
       });
       if (!res.ok) return fail(res.error || '注释失败');
-      nginxHealthCache = null;
+      invalidateNginxCachesForHost(serverSession.host);
       const health = await serverSession.checkNginxHealth().catch(() => null);
       if (health && health.ok) nginxHealthCache = { at: Date.now(), host: serverSession.host, data: health };
       return ok({ ...res, health: health && health.ok ? health : null });
@@ -6042,17 +6146,17 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
         lastNginxState = ng;
       } catch { ng = null; }
     }
-    if (ng && ng.installed) {
-      /* 443/80 是「方案 Y 的入口」，不是必须存在的端口：服务器上还没配 https 站点时 443 本来
-       * 就不该有人监听。标成 optional，矩阵里显示「未启用」而不是「没有程序监听」的红色告警，
-       * 也不计入问题数（1.2.73）。 */
+    const isCaddy = !!(ng && (ng.caddyManaged || ng.gatewayMode === 'managed-caddy'));
+    const isExtGw = !!(ng && (ng.gatewayMode === 'external-gateway' || ng.externalGateway));
+    if (ng && (ng.installed || isCaddy || isExtGw)) {
+      const gwLabel = isCaddy ? 'Caddy' : (isExtGw ? (ng.gatewayName || '外部网关') : 'nginx');
       const hasTls = Array.isArray(ng.certs) && ng.certs.length > 0;
       const httpsLive = ng.port443Free === false;
       const httpLive = ng.port80Free === false;
-      if (httpsLive || (ng.proxyConfigured && hasTls)) out.push({ port: 443, proto: 'tcp', label: 'nginx' });
-      else out.push({ port: 443, proto: 'tcp', label: 'nginx', optional: true });
-      if (httpLive || ng.proxyConfigured) out.push({ port: 80, proto: 'tcp', label: 'nginx' });
-      else out.push({ port: 80, proto: 'tcp', label: 'nginx', optional: true });
+      if (isCaddy || isExtGw || httpsLive || (ng.proxyConfigured && hasTls)) out.push({ port: 443, proto: 'tcp', label: gwLabel });
+      else out.push({ port: 443, proto: 'tcp', label: gwLabel, optional: true });
+      if (isCaddy || isExtGw || httpLive || ng.proxyConfigured) out.push({ port: 80, proto: 'tcp', label: gwLabel });
+      else out.push({ port: 80, proto: 'tcp', label: gwLabel, optional: true });
     }
     return out;
   }
@@ -6065,11 +6169,10 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       if (epoch !== sessionEpoch) return staleFail();
       const cfgPorts = serverConfig.summary ? serverSession.configPorts(serverConfig.content) : [];
       const proxyPorts = proxyRemotePorts();
-      /* 系统端口也要参与判定：SSH 是管理通道，nginx 80/443 是方案 Y 的公网入口。
-       * 以前这两类完全不在清单里，用户根本看不到「443 有没有被放行」。 */
+      /* 系统端口也要参与判定：SSH 是管理通道，nginx / Caddy / 外部网关 80/443 是方案 Y 的公网入口。 */
       const sysPorts = await collectSystemPorts();
       const [allowed, listenPorts] = await Promise.all([
-        serverSession.readFirewallAllowed(),
+        serverSession.readFirewallAllowed(det),
         serverSession.readListenPorts().catch(() => null),
       ]);
       /* 我们现在就通过这条 SSH 连接在说话 —— 那 SSH 端口必然在监听。
@@ -7622,8 +7725,8 @@ async function syncNginxProxyStateInBackground() {
     try {
       if (sessionEpoch !== myEpoch) return; // 期间用户操作了服务器页，放弃
       const proxyConfigured = await serverSession.nginxProxyConfigured();
-      // 状态属于「这台服务器」的档案；同步后立即断开。
-      if (setProfileNginxProxy(profile.id, proxyConfigured)) pushState();
+      // 状态属于「这台服务器」的档案；保留 externalGateway 标记，同步后立即断开。
+      if (setProfileNginxProxy(profile.id, proxyConfigured || !!profile.externalGateway)) pushState();
     } finally {
       // 只有会话仍是本次后台同步发起的才断开，绝不掐断期间用户主动连上的新 SSH 会话
       if (sessionEpoch === myEpoch) serverSession.disconnect();

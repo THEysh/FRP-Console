@@ -667,6 +667,8 @@ function formatAllowPorts(allowPorts) {
   if (!Array.isArray(allowPorts) || allowPorts.length === 0) return '';
   return allowPorts
     .map((entry) => {
+      if (typeof entry === 'number' && Number.isInteger(entry) && entry >= 1 && entry <= 65535) return String(entry);
+      if (typeof entry === 'string' && entry.trim()) return entry.trim();
       if (!entry || typeof entry !== 'object') return '';
       if (entry.single != null) return String(entry.single);
       if (entry.start != null && entry.end != null) return `${entry.start}-${entry.end}`;

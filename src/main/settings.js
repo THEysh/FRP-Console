@@ -223,7 +223,7 @@ function sanitizeSettings(input) {
   out.runMode = out.runMode === 'managed' ? 'managed' : 'auto';
   for (const key of PORT_KEYS) {
     const n = Math.floor(Number(out[key]));
-    const min = key === 'adminPort' ? 1 : 0; // vhost 端口 0 表示“没填”
+    const min = key === 'adminPort' ? 1024 : 0; // vhost 端口 0 表示“没填”；adminPort 全链路统一 1024..65535
     out[key] = Number.isFinite(n) && n >= min && n <= 65535 ? n : DEFAULT_SETTINGS[key];
   }
   const poll = Math.floor(Number(out.pollIntervalMs));
@@ -615,15 +615,21 @@ function save(patch) {
   const switching = !!(wantedActive && wantedActive !== prevActiveId
     && list.some((item) => item.id === wantedActive));
   const activeId = switching ? wantedActive : incoming.activeConnectionId;
-  if (switching) {
-    // 切到另一条：顶层三个字段跟着新的那条走（不要把新连接的路径覆盖成旧的）
+  const hasLegacyPatch = !!(patch && (
+    Object.prototype.hasOwnProperty.call(patch, 'configPath')
+    || Object.prototype.hasOwnProperty.call(patch, 'logPath')
+    || Object.prototype.hasOwnProperty.call(patch, 'adminPort')
+  ));
+  const hasConnectionsPatch = !!(patch && Object.prototype.hasOwnProperty.call(patch, 'connections'));
+  if (switching || (hasConnectionsPatch && !hasLegacyPatch)) {
+    // 切到另一条或直接改 connections 时：顶层三个字段跟着当前连接走，避免旧顶层值反过来把刚改的连接覆盖回去
     const target = connections.findConnection(list, activeId);
     if (target) {
       cached.configPath = target.configPath || '';
       cached.logPath = target.logPath || '';
       cached.adminPort = target.adminPort || DEFAULT_SETTINGS.adminPort;
     }
-  } else {
+  } else if (hasLegacyPatch) {
     const applied = connections.applyLegacyPaths(list, activeId, {
       configPath: cached.configPath,
       logPath: cached.logPath,
