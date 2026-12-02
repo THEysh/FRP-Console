@@ -1187,8 +1187,11 @@ function renderProxies(force = false) {
           ? `<div class="empty" style="padding:44px 20px">
               <div class="empty-illustration">${icon('link')}</div>
               <strong>还没有代理映射</strong>
-              <p>点击右上角“新增代理”，把本机运行的 Web 服务、远程桌面或其他端口发布到公网。</p>
-              <button class="btn primary" type="button" data-act="proxy.add">${icon('plus')}<span>新增代理</span></button>
+              <p>选择你想要发布的场景：Web 网站只需填域名和本地端口，其他服务填端口即可发布到公网。</p>
+              <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center">
+                <button class="btn primary" type="button" data-act="proxy.add.https">${icon('globe')}<span>发布一个 HTTPS 网站</span></button>
+                <button class="btn" type="button" data-act="proxy.add">${icon('plus')}<span>映射一个 TCP 端口</span></button>
+              </div>
             </div>`
           : `<table class="proxy-table">
               <thead><tr>
@@ -2534,9 +2537,9 @@ function nginxCardMarkup() {
   } else if (gatewayMode === 'managed-caddy') {
     bodyContent = `
       <div class="gw-body">
-        <div class="note">${icon('check')}<div><strong>Caddy 自动 HTTPS 托管中</strong><br>${caddyDomains.length ? `${esc(caddyDomains.join('、'))} → Caddy 80/443 → frps（<code>${esc(upstreamAddr)}</code>）` : '尚未同步任何域名代理。在「代理映射」新增带域名的代理后，点下方「同步当前代理域名」即可自动申请证书。'}<br><span class="field-hint">可在「HTTPS 证书」页查看 Caddy 签出的证书到期时间或安全移除托管域名。</span></div></div>
+        <div class="note">${icon('check')}<div><strong>Caddy 自动 HTTPS 托管中</strong><br>${caddyDomains.length ? `${esc(caddyDomains.join('、'))} → Caddy 80/443 → frps（<code>${esc(upstreamAddr)}</code>）` : '尚未同步任何域名代理。在「代理映射」新增带域名的代理后会自动同步到 Caddy 并申请证书。'}<br><span class="field-hint">${S.server.nginxBusy && S.server.caddySyncStatus ? esc(S.server.caddySyncStatus) : '可在「HTTPS 证书」页查看 Caddy 签出的证书到期时间或安全移除托管域名。'}</span></div></div>
         <div class="gw-actions-bar">
-          <button class="btn primary" type="button" data-act="server.caddy.sync" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('reload')}<span>${S.server.nginxBusy ? '同步中…' : '同步当前代理域名'}</span></button>
+          <button class="btn primary" type="button" data-act="server.caddy.sync" ${S.server.nginxBusy ? 'disabled' : ''}>${S.server.nginxBusy ? '<span class="spinner-sm"></span>' : icon('reload')}<span>${S.server.nginxBusy ? (S.server.caddySyncStatus || '同步中…') : '同步当前代理域名'}</span></button>
           <button class="btn" type="button" data-act="nav" data-view="certs">${icon('shield')}<span>查看证书状态</span></button>
         </div>
       </div>`;
@@ -5787,6 +5790,9 @@ function domainWizardHtml() {
               <input class="input" id="cert-domains" placeholder="example.com, *.example.com（逗号分隔）" value="${esc(w.domain || '')}" />
               <input class="input" id="cert-email" value="${esc(dnsCfg.acmeEmail || '')}" placeholder="联系邮箱（用于到期提醒）" />
               <button class="btn primary" type="button" data-act="certs.issue" ${S.certs.issuing ? 'disabled' : ''}>${S.certs.issuing ? '<span class="spinner-sm"></span>' : icon('shield')}<span>${S.certs.issuing ? '签发中，请稍候…' : '签发证书'}</span></button>
+              ${caddyActive && domain && !domain.startsWith('*.')
+                ? `<button class="btn primary" type="button" data-act="dw.create-proxy" data-domain="${esc(domain)}">${icon('plus')}<span>用 ${esc(domain)} 新建 HTTPS 代理</span></button>`
+                : ''}
               ${caddyActive && S.server.connected && S.server.nginx && S.server.nginx.gatewayMode === 'managed-caddy'
                 ? `<button class="btn" type="button" data-act="server.caddy.sync">${icon('reload')}<span>同步代理域名到 Caddy</span></button>`
                 : ''}
@@ -6419,6 +6425,23 @@ async function handleAction(act, dataset, btn) {
       case 'proxy.add':
         openProxyEditor({ mode: 'add' });
         break;
+      case 'proxy.add.https':
+        openProxyEditor({ mode: 'add', proxy: { type: 'https', localIP: '127.0.0.1' } });
+        break;
+      case 'dw.create-proxy': {
+        const d = String(dataset.domain || '').trim().toLowerCase();
+        const baseName = d ? d.split('.')[0].replace(/[^a-z0-9_-]/g, '') || 'web' : 'web';
+        setView('proxies');
+        renderProxies(true);
+        openProxyEditor({ mode: 'add', proxy: { type: 'https', name: uniqueName(baseName), customDomains: d ? [d] : [], localIP: '127.0.0.1' } });
+        break;
+      }
+      case 'proxyform.advtls': {
+        if (S.proxyEdit) S.proxyEdit.showAdvTls = !S.proxyEdit.showAdvTls;
+        const t = $('#pf-type') ? $('#pf-type').value : 'https';
+        setProxyFormType(t);
+        break;
+      }
       case 'proxy.edit': {
         const all = (S.state && Array.isArray(S.state.proxiesAll) && S.state.proxiesAll.length)
           ? S.state.proxiesAll
@@ -6723,6 +6746,7 @@ async function handleAction(act, dataset, btn) {
       case 'server.caddy.sync': {
         if (S.server.nginxBusy) break;
         S.server.nginxBusy = true;
+        S.server.caddySyncStatus = '正在写入并校验 Caddyfile、重载服务…';
         renderServer(true);
         try {
           const res = await FRP.serverCaddySync();
@@ -6734,13 +6758,17 @@ async function handleAction(act, dataset, btn) {
             '已同步代理域名到 Caddy',
             warns.length
               ? `已同步 ${doms.length} 个域名，注意 DNS 解析：${warns[0]}`
-              : (doms.length ? `当前托管：${doms.join('、')}` : '当前服务器暂无非通配符域名代理'),
+              : (doms.length ? `已生效：${doms.join('、')} · Caddy 正在后台自动申请证书（约 5~10 秒生效）` : '当前服务器暂无非通配符域名代理'),
           );
+          if (S.server.nginx) {
+            S.server.nginx = { ...S.server.nginx, caddyDomains: doms, frpsHttpPort: (res.data && res.data.frpsHttpPort) || S.server.nginx.frpsHttpPort };
+          }
           if (S.certs && S.certs.server) S.certs.server.loaded = false;
-          await loadServerNginx(true);
           loadServerFirewall(true).catch(() => {});
+          if (doms.length) setTimeout(() => { loadServerCerts({ force: true }).catch(() => {}); }, 8000);
         } finally {
           S.server.nginxBusy = false;
+          S.server.caddySyncStatus = '';
           renderServer(true);
         }
         break;
@@ -8060,6 +8088,7 @@ function openProxyEditor({ mode, proxy = null, preset = null }) {
             <div class="field-hint">HTTP/HTTPS 类型必填；使用 frps 的 vhost 域名转发。</div>
             <div class="field-hint" id="pf-domain-readiness" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px"></div>
           </div>
+          <div class="field span-2 hidden" id="pf-auto-https-note"></div>
           <div class="field span-2 hidden" id="pf-plugin-field">
             <label>HTTPS 证书 / TLS 终止</label>
             <div class="seg" id="pf-plugin-types">
@@ -8091,6 +8120,7 @@ function openProxyEditor({ mode, proxy = null, preset = null }) {
             </div>
             <div class="field-hint">证书和私钥由 Let's Encrypt 或你自己的证书源签发，路径必须是 frpc 这台机器上的绝对路径。证书绑定的域名要和上面的自定义域名一致。</div>
           </div>
+          <div class="field span-2 hidden" id="pf-live-preview"></div>
           <div class="field span-2">
             <label>传输选项</label>
             <div class="stack" style="gap:0">
@@ -8137,7 +8167,12 @@ function openProxyEditor({ mode, proxy = null, preset = null }) {
           ? '可更换目标服务器：改选后保存会自动把代理迁移到新服务器的 frpc.toml。'
           : '代理会写进所选服务器的 frpc.toml；同一台服务器上不能重名。';
       }
+      setProxyFormType($('#pf-type') ? $('#pf-type').value : 'tcp');
     });
+  }
+  for (const id of ['#pf-domains', '#pf-localip', '#pf-localport', '#pf-remote', '#pf-openpath']) {
+    const el = $(id);
+    if (el) el.addEventListener('input', () => updateProxyLivePreview());
   }
   const domainsInput = $('#pf-domains');
   if (domainsInput) {
@@ -8191,6 +8226,64 @@ function refreshProxyPluginFields() {
   renderPluginCertMatch();
 }
 
+function targetAutoHttpsInfo(connId = '') {
+  const id = connId || ($('#pf-target') ? $('#pf-target').value : '') || activeConnId();
+  const conn = connList().find((c) => c.id === id) || null;
+  const host = String((conn && (conn.host || conn.serverAddr)) || '').trim().toLowerCase();
+  const isSessionHost = !!(S.server && S.server.connected && S.server.host && host && String(S.server.host).toLowerCase() === host);
+  const ng = isSessionHost ? S.server.nginx : null;
+  if (ng && ng.gatewayMode === 'managed-caddy') {
+    return { active: true, isCaddy: true, label: 'Caddy 自动 HTTPS (443)' };
+  }
+  if (ng && ng.gatewayMode === 'host-nginx' && ng.proxyConfigured && Array.isArray(ng.certs) && ng.certs.length && !(ng.missingCertFiles || []).length) {
+    return { active: true, isCaddy: false, label: 'nginx 443 反代' };
+  }
+  if (ng && (ng.gatewayMode === 'external-gateway' || ng.externalGateway)) {
+    return { active: true, isCaddy: false, label: `${ng.gatewayName || '外部网关'} (443)` };
+  }
+  const prof = (S.server && Array.isArray(S.server.profiles) ? S.server.profiles : []).find(
+    (p) => p && host && String(p.host || '').toLowerCase() === host,
+  );
+  if (prof && (prof.nginxProxyEnabled || prof.externalGateway)) {
+    return { active: true, isCaddy: false, label: prof.externalGateway ? '外部网关 (443)' : '服务器 443 反代' };
+  }
+  return { active: false, isCaddy: false, label: '' };
+}
+
+function updateProxyLivePreview() {
+  const box = $('#pf-live-preview');
+  if (!box) return;
+  const type = $('#pf-type') ? $('#pf-type').value : 'tcp';
+  const localIP = ($('#pf-localip') ? $('#pf-localip').value : '').trim() || '127.0.0.1';
+  const localPort = ($('#pf-localport') ? $('#pf-localport').value : '').trim();
+  const remotePort = ($('#pf-remote') ? $('#pf-remote').value : '').trim();
+  const openPath = ($('#pf-openpath') ? $('#pf-openpath').value : '').trim();
+  const firstDomain = (($('#pf-domains') ? $('#pf-domains').value : '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean))[0] || '';
+  const connId = ($('#pf-target') ? $('#pf-target').value : '') || activeConnId();
+  const conn = connList().find((c) => c.id === connId) || null;
+  const serverAddr = String((conn && (conn.serverAddr || conn.host)) || (S.state && S.state.config && S.state.config.serverAddr) || '').trim();
+  const autoHttps = targetAutoHttpsInfo(connId);
+  const pathSuffix = openPath ? (openPath.startsWith('/') ? openPath : `/${openPath}`) : '';
+  let text = '';
+  if ((type === 'http' || type === 'https') && firstDomain) {
+    if (autoHttps.active && !currentProxyPlugin()) {
+      text = `<code>https://${esc(firstDomain)}${esc(pathSuffix)}</code> → ${esc(autoHttps.label)} → <code>${esc(localIP)}:${esc(localPort || '本地端口')}</code>`;
+    } else {
+      const scheme = type === 'https' || currentProxyPlugin() ? 'https' : 'http';
+      text = `<code>${scheme}://${esc(firstDomain)}${esc(pathSuffix)}</code> → frps → <code>${esc(localIP)}:${esc(localPort || '本地端口')}</code>`;
+    }
+  } else if ((type === 'tcp' || type === 'udp') && (remotePort || serverAddr)) {
+    text = `<code>${esc(serverAddr || '服务器IP')}:${esc(remotePort || '公网端口')}</code> (${type.toUpperCase()}) → <code>${esc(localIP)}:${esc(localPort || '本地端口')}</code>`;
+  }
+  if (!text) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+  box.classList.remove('hidden');
+  box.innerHTML = `<div class="note ok" style="margin:0">${icon('globe')}<div><strong>访问效果预览</strong><br>${text}</div></div>`;
+}
+
 function setProxyFormType(type) {
   const hidden = $('#pf-type');
   if (hidden) hidden.value = type;
@@ -8198,20 +8291,40 @@ function setProxyFormType(type) {
   const needsRemote = type === 'tcp' || type === 'udp';
   const domainType = type === 'http' || type === 'https' || type === 'tcpmux';
   const pluginAllowed = type === 'http' || type === 'https';
+  const autoHttps = targetAutoHttpsInfo();
+  const showAdvTls = !!(S.proxyEdit && S.proxyEdit.showAdvTls) || !!currentProxyPlugin();
+  const hidePluginForAuto = pluginAllowed && autoHttps.active && !showAdvTls;
   const remoteField = $('#pf-remote-field');
   const domainField = $('#pf-domain-field');
   const pluginField = $('#pf-plugin-field');
+  const autoNote = $('#pf-auto-https-note');
   const openPathField = $('#pf-openpath-field');
   if (remoteField) remoteField.classList.toggle('hidden', !needsRemote);
   if (domainField) domainField.classList.toggle('hidden', !domainType);
-  if (pluginField) pluginField.classList.toggle('hidden', !pluginAllowed);
+  if (pluginField) pluginField.classList.toggle('hidden', !pluginAllowed || hidePluginForAuto);
+  if (autoNote) {
+    if (pluginAllowed && autoHttps.active) {
+      autoNote.classList.remove('hidden');
+      autoNote.innerHTML = `<div class="note ok" style="margin:0">${icon('shield')}<div>
+        <strong>已启用 ${esc(autoHttps.label)}</strong><br>
+        ${autoHttps.isCaddy
+          ? '只需填写域名和本地端口，保存后将<b>自动同步到 Caddy 并申请证书</b>，无需手填证书路径。'
+          : '服务器 443 端口会统一终止 HTTPS，只需填写域名和本地端口，无需配置本地证书插件。'}
+        <div style="margin-top:6px"><button class="btn ghost small" type="button" data-act="proxyform.advtls">${showAdvTls ? '收起高级 TLS 选项' : '高级：手动指定本地证书 / 独立端口'}</button></div>
+      </div></div>`;
+    } else {
+      autoNote.classList.add('hidden');
+      autoNote.innerHTML = '';
+    }
+  }
   /* 访问路径只对能被浏览器打开的类型有意义：udp/sudp/stcp/xtcp/tcpmux 没有可访问的 URL。 */
   if (openPathField) openPathField.classList.toggle('hidden', ['udp', 'sudp', 'stcp', 'xtcp', 'tcpmux'].includes(type));
-  // 切到非 http/https 时，插件字段一起收起；再切回 http/https 时按当前插件类型恢复显示
-  if (!pluginAllowed) setProxyPluginFields('');
+  // 切到非 http/https 或自动 HTTPS 隐藏插件时收起插件字段
+  if (!pluginAllowed || hidePluginForAuto) setProxyPluginFields('');
   else refreshProxyPluginFields();
   const remoteInput = $('#pf-remote');
   if (needsRemote && remoteInput && !remoteInput.value) suggestRemotePort(type);
+  updateProxyLivePreview();
 }
 
 /* ---------- 域名就绪提示（A/C） ----------
@@ -8387,15 +8500,20 @@ async function submitProxyForm(form, mode) {
   if (pluginType && !pluginCrtPath) return showError('使用 https2http / https2https 需要填写证书文件（crtPath）');
   if (pluginType && !pluginKeyPath) return showError('使用 https2http / https2https 需要填写私钥文件（keyPath）');
 
+  const autoHttps = targetAutoHttpsInfo(connectionId);
+  // 服务器已启用 Caddy / nginx 443 自动 HTTPS 且用户未手配本地证书插件时，
+  // 界面选 HTTPS 底层自动按 http 转发，彻底消除「想要 HTTPS 却被迫选 HTTP」的心智矛盾。
+  const effectiveType = (autoHttps.active && type === 'https' && !pluginType) ? 'http' : type;
+
   const input = {
-    name, type, localIP, localPort,
+    name, type: effectiveType, localIP, localPort,
     remotePort: needsRemote ? remotePort : null,
     customDomains: domains,
     useCompression,
     useEncryption,
     /* 访问路径只存在我们这边（frpc.toml 不认），主进程按代理名记进 settings。
      * udp/stcp/xtcp/tcpmux 没有可访问的 URL，填了也没意义，直接丢掉。 */
-    openPath: ['udp', 'sudp', 'stcp', 'xtcp', 'tcpmux'].includes(type) ? '' : openPathRaw,
+    openPath: ['udp', 'sudp', 'stcp', 'xtcp', 'tcpmux'].includes(effectiveType) ? '' : openPathRaw,
   };
   if (pluginType) {
     input.plugin = {
@@ -8440,13 +8558,28 @@ async function submitProxyForm(form, mode) {
   const reloaded = !!(res.data && res.data.reloaded);
   const migratedFrom = (res.data && res.data.migratedFrom) || '';
   const targetName = (res.data && res.data.connectionName) || '';
-  toast(
-    'success',
-    migratedFrom ? '代理已迁移并保存' : (mode === 'edit' ? '代理已更新' : '代理已创建'),
-    migratedFrom
-      ? `${name} · 已从「${migratedFrom}」迁移到「${targetName}」${reloaded ? '并已热重载' : '，隧道启动后生效'}`
-      : `${name} · 配置已写入${targetName ? '「' + targetName + '」' : ''}${reloaded ? '并已热重载' : '，隧道启动后生效'}`,
-  );
+  const caddySync = (res.data && res.data.caddySync) || null;
+  if (caddySync && caddySync.synced) {
+    const doms = caddySync.domains || [];
+    if (S.server && S.server.nginx) {
+      S.server.nginx = { ...S.server.nginx, caddyDomains: doms, frpsHttpPort: caddySync.frpsHttpPort || S.server.nginx.frpsHttpPort };
+    }
+    if (S.certs && S.certs.server) S.certs.server.loaded = false;
+    toast(
+      'success',
+      '代理已保存并自动同步到 Caddy',
+      `${name} · Caddy 正在后台为 ${doms.join('、') || domains} 自动申请 HTTPS 证书（约 5~10 秒生效）`,
+    );
+    if (doms.length) setTimeout(() => { loadServerCerts({ force: true }).catch(() => {}); }, 8000);
+  } else {
+    toast(
+      'success',
+      migratedFrom ? '代理已迁移并保存' : (mode === 'edit' ? '代理已更新' : '代理已创建'),
+      migratedFrom
+        ? `${name} · 已从「${migratedFrom}」迁移到「${targetName}」${reloaded ? '并已热重载' : '，隧道启动后生效'}`
+        : `${name} · 配置已写入${targetName ? '「' + targetName + '」' : ''}${reloaded ? '并已热重载' : '，隧道启动后生效'}`,
+    );
+  }
   const warnings = (res.data && res.data.warnings) || [];
   if (warnings.length) toast('warn', '代理已保存，但请注意', warnings[0]);
   S.lastKeys.proxies = '';

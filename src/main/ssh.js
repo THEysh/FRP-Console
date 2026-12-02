@@ -2043,46 +2043,49 @@ class ServerSession {
     return { ok: true };
   }
 
-  /* 写入 /etc/caddy/conf.d/frp-console.caddy：写前备份 + caddy validate + 失败自动回滚 + reload。 */
+  /* 写入 /etc/caddy/conf.d/frp-console.caddy：单次原子 SSH 脚本完成 写前备份 + 写入 + caddy validate + 失败自动回滚 + reload。
+   * 替代旧版 8 次串行 SSH RTT（海外机 15~20s 且易超时 → ~1s 完成）。 */
   async writeCaddyRoutes(routes = []) {
     if (!this.connected) return { ok: false, error: '尚未连接服务器' };
     const sudo = await this.detectSudo();
     if (!sudo.ok) return sudo;
     const prefix = sudo.prefix;
     const { content, domains } = renderCaddyRoutes(routes);
-    await this.exec(`${prefix}mkdir -p ${shellQuote(CADDY_CONF_DIR)}`, 8000);
-    const existed = firstLine((await this.exec(`[ -f ${shellQuote(CADDY_MANAGED_CONF)} ] && echo yes || true`, 6000)).stdout) === 'yes';
-    const prevBak = '/tmp/frp-console-caddy.prev';
-    if (existed) {
-      await this.exec(`${prefix}cp -p ${shellQuote(CADDY_MANAGED_CONF)} ${prevBak} 2>/dev/null || true`, 6000);
-    }
     const b64 = Buffer.from(content, 'utf8').toString('base64');
     const tmp = '/tmp/frp-console-caddy.conf';
-    await this.exec(`base64 -d > ${tmp}`, 15000, { stdin: `${b64}\n` });
-    const install = await this.exec(`${prefix}install -m 644 ${tmp} ${shellQuote(CADDY_MANAGED_CONF)} && rm -f ${tmp}`, 10000);
-    if (!install.ok) {
-      return { ok: false, error: `写入 Caddy 配置失败：${(install.stderr || install.stdout || '权限不足').trim()}` };
+    const prevBak = '/tmp/frp-console-caddy.prev';
+    const script = [
+      'set +e',
+      `${prefix}mkdir -p ${shellQuote(CADDY_CONF_DIR)}`,
+      `HAD_PREV=0; if [ -f ${shellQuote(CADDY_MANAGED_CONF)} ]; then HAD_PREV=1; ${prefix}cp -p ${shellQuote(CADDY_MANAGED_CONF)} ${prevBak} 2>/dev/null || true; fi`,
+      `base64 -d > ${tmp}`,
+      `if ! ${prefix}install -m 644 ${tmp} ${shellQuote(CADDY_MANAGED_CONF)}; then rm -f ${tmp} ${prevBak} 2>/dev/null; echo "@@INSTALL_FAIL"; exit 1; fi`,
+      `rm -f ${tmp} 2>/dev/null || true`,
+      `VAL_OUT=$(${prefix}caddy validate --config ${shellQuote(CADDY_MAIN_CONF)} 2>&1); VAL_RC=$?`,
+      'if [ "$VAL_RC" -ne 0 ]; then',
+      `  if [ "$HAD_PREV" = 1 ]; then ${prefix}cp -p ${prevBak} ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null || true; else ${prefix}rm -f ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null || true; fi`,
+      `  rm -f ${prevBak} 2>/dev/null || true`,
+      '  echo "@@VAL_FAIL"; printf "%s\\n" "$VAL_OUT"; exit 2',
+      'fi',
+      `rm -f ${prevBak} 2>/dev/null || true`,
+      `REL_OUT=$(${prefix}systemctl reload caddy 2>&1 || ${prefix}systemctl restart caddy 2>&1); REL_RC=$?`,
+      'if [ "$REL_RC" -ne 0 ]; then echo "@@REL_FAIL"; printf "%s\\n" "$REL_OUT"; exit 3; fi',
+      'echo "@@CADDY_OK"',
+    ].join('\n');
+    const res = await this.exec(script, 30000, { stdin: `${b64}\n` });
+    const out = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+    if (out.includes('@@CADDY_OK')) {
+      return { ok: true, confPath: CADDY_MANAGED_CONF, domains };
     }
-    const val = await this.exec(`${prefix}caddy validate --config ${shellQuote(CADDY_MAIN_CONF)} 2>&1`, 15000);
-    if (!val.ok) {
-      if (existed) {
-        await this.exec(`${prefix}cp -p ${prevBak} ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null || true`, 8000);
-      } else {
-        await this.exec(`${prefix}rm -f ${shellQuote(CADDY_MANAGED_CONF)} 2>/dev/null || true`, 8000);
-      }
-      await this.exec(`rm -f ${prevBak} 2>/dev/null || true`, 4000);
-      return {
-        ok: false,
-        rolledBack: true,
-        error: `Caddy 配置校验失败，已自动回滚：${(val.stderr || val.stdout || '').trim().split('\n').slice(-3).join(' ')}`,
-      };
+    if (out.includes('@@VAL_FAIL')) {
+      const msg = out.split('@@VAL_FAIL')[1].trim().split('\n').slice(-3).join(' ');
+      return { ok: false, rolledBack: true, error: `Caddy 配置校验失败，已自动回滚：${msg}` };
     }
-    await this.exec(`rm -f ${prevBak} 2>/dev/null || true`, 4000);
-    const rel = await this.exec(`${prefix}systemctl reload caddy 2>&1 || ${prefix}systemctl restart caddy 2>&1`, 15000);
-    if (!rel.ok) {
-      return { ok: false, error: `重载 Caddy 失败：${(rel.stderr || rel.stdout || '').trim()}` };
+    if (out.includes('@@REL_FAIL')) {
+      const msg = out.split('@@REL_FAIL')[1].trim().split('\n').slice(-3).join(' ');
+      return { ok: false, error: `重载 Caddy 失败：${msg}` };
     }
-    return { ok: true, confPath: CADDY_MANAGED_CONF, domains };
+    return { ok: false, error: `写入 Caddy 配置失败：${out.replace(/@@INSTALL_FAIL/g, '').trim() || res.error || '权限不足'}` };
   }
 
   /* 把本机签好的证书（fullchain + 私钥）上传到服务器 /etc/nginx/ssl/<域名>/。 */

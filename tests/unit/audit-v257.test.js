@@ -161,3 +161,24 @@ test('dnscheck: 免 Token 自动识别 Cloudflare 橙云 IP 段并返回 proxied
   assert.equal(judged.tone, 'ok');
   assert.equal(judged.proxied, true);
 });
+
+test('writeCaddyRoutes() 合并为单次原子 SSH exec（替代 8 次串行 RTT）', async () => {
+  const session = new ServerSession();
+  session.connected = true;
+  session._sudoCache = { ok: true, prefix: '' };
+  let calls = 0;
+  let receivedStdin = '';
+  session.exec = async (script, _timeout, opts) => {
+    calls += 1;
+    receivedStdin = (opts && opts.stdin) || '';
+    assert.match(script, /caddy validate/);
+    assert.match(script, /systemctl reload caddy/);
+    return { ok: true, stdout: '@@CADDY_OK\n', stderr: '' };
+  };
+  const res = await session.writeCaddyRoutes([{ domain: 'finder.theysh.cn', upstreamPort: 8080 }]);
+  assert.equal(res.ok, true);
+  assert.equal(calls, 1, 'writeCaddyRoutes 应只发起 1 次 SSH exec');
+  assert.deepEqual(res.domains, ['finder.theysh.cn']);
+  const decoded = Buffer.from(receivedStdin.trim(), 'base64').toString('utf8');
+  assert.match(decoded, /finder\.theysh\.cn/);
+});

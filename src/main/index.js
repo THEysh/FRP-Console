@@ -4367,8 +4367,15 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     /* 方案 Y：用户填了 https 类型或 TLS 插件，被自动纠正成纯 http 时明确告知，
      * 免得「我明明选了 https 怎么变成 http」的困惑。 */
     const wantedTls = String(input.type || '').toLowerCase() === 'https' || !!(input.plugin && input.plugin.type);
+    const isManagedCaddy = !!(lastNginxState && serverSession.connected && lastNginxState.serverHost === serverSession.host
+      && String(next.serverAddr || '').toLowerCase() === String(serverSession.host || '').toLowerCase()
+      && lastNginxState.gatewayMode === 'managed-caddy');
     if (yMode && wantedTls && proxy.type === 'http') {
-      proxyWarnings.push('此服务器已由 nginx 统一终止 TLS：已自动改为 http 类型（无需证书插件），浏览器访问 https://域名 即可');
+      proxyWarnings.push(
+        isManagedCaddy
+          ? '此服务器已启用 Caddy 自动 HTTPS（443）：底层已自动按 http 转发，浏览器直接访问 https://域名 即可'
+          : '此服务器已由 nginx 统一终止 TLS：已自动改为 http 类型（无需证书插件），浏览器访问 https://域名 即可',
+      );
     }
     const result = isCurrent ? await applyAndMaybeReload(next) : await applyToParkedConnection(targetConn, next);
     if (!result.ok) return result;
@@ -4403,6 +4410,10 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     // 地址是这次现填的：顺手把「本机隧道目标」记到这个档案上，概览和服务器页才不会
     // 出现「本机隧道还没有归属到任何档案」。
     if (seed) settings = settingsModule.save({ clientServerId: seed.id });
+    let caddySync = null;
+    if ((Array.isArray(proxy.customDomains) && proxy.customDomains.length) || proxy.subdomain) {
+      caddySync = await syncCaddyIfManagedForHost(next.serverAddr).catch(() => null);
+    }
     pushState();
     return ok({
       state: buildState(),
@@ -4413,6 +4424,7 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
       connectionName: targetConn ? targetConn.name : ((connectionById(targetId) || {}).name || ''),
       migratedFrom: isMove && sourceConn ? (sourceConn.name || sourceConn.id) : '',
       seededFrom: seed ? seed.name : '',
+      caddySync,
       warnings: proxyWarnings,
     });
   });
@@ -4459,8 +4471,9 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     /* 当前连接走原路（带回滚与全量状态刷新）；别的连接写它自己的文件并重载它自己的 frpc。 */
     const result = isCurrent ? await applyAndMaybeReload(next) : await applyToParkedConnection(targetConn, next);
     if (!result.ok) return result;
+    const caddySync = await syncCaddyIfManagedForHost(next.serverAddr).catch(() => null);
     pushState();
-    return ok({ state: result.state, reloaded: result.reloaded, connectionId: targetId });
+    return ok({ state: result.state, reloaded: result.reloaded, connectionId: targetId, caddySync });
   });
 
   /* 端口建议/随机：找不到时必须说清原因。以前只回 {port:null}，
@@ -5924,6 +5937,25 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     return routes;
   }
 
+  /* 若目标服务器正是当前已连接且启用了托管 Caddy 的机器，自动把最新域名同步到 Caddy（单次 RTT ~1s）。 */
+  async function syncCaddyIfManagedForHost(host) {
+    const targetHost = String(host || '').trim().toLowerCase();
+    if (!targetHost || !serverSession.connected) return null;
+    if (String(serverSession.host || '').trim().toLowerCase() !== targetHost) return null;
+    const cachedCaddy = !!(lastNginxState && lastNginxState.serverHost === serverSession.host && lastNginxState.gatewayMode === 'managed-caddy');
+    if (!cachedCaddy) return null;
+    const vhost = await ensureVhostPort('http').catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
+    const frpsHttpPort = (vhost.ok && Number(vhost.port)) || 8080;
+    const routes = collectCaddyRoutesForSession(frpsHttpPort);
+    const written = await serverSession.writeCaddyRoutes(routes);
+    if (!written.ok) return { synced: false, error: written.error || '同步 Caddy 失败' };
+    if (lastNginxState && lastNginxState.serverHost === serverSession.host) {
+      lastNginxState = { ...lastNginxState, caddyDomains: written.domains || [], frpsHttpPort, at: Date.now() };
+    }
+    invalidateCertScanCache(serverSession.host, serverSession.port);
+    return { synced: true, domains: written.domains || [], frpsHttpPort };
+  }
+
   /* 轻量 DNS 指向核对：提醒用户哪些域名还没把 A 记录指到当前服务器 IP。 */
   async function checkCaddyDnsWarnings(domains = []) {
     const dnsPromises = require('node:dns').promises;
@@ -5989,16 +6021,21 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
   ipcMain.handle('server:caddy-sync', async () => {
     if (!serverSession.connected) return fail('尚未连接服务器');
     try {
-      const detect = await serverSession.detectNginx();
-      if (detect.gatewayMode !== 'managed-caddy') {
-        return fail('当前服务器未启用托管 Caddy');
+      const cachedCaddy = !!(lastNginxState && lastNginxState.serverHost === serverSession.host && lastNginxState.gatewayMode === 'managed-caddy');
+      if (!cachedCaddy) {
+        const detect = await serverSession.detectNginx();
+        if (detect.gatewayMode !== 'managed-caddy') {
+          return fail('当前服务器未启用托管 Caddy');
+        }
       }
       const vhost = await ensureVhostPort('http').catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
       const frpsHttpPort = (vhost.ok && Number(vhost.port)) || 8080;
       const routes = collectCaddyRoutesForSession(frpsHttpPort);
       const written = await serverSession.writeCaddyRoutes(routes);
       if (!written.ok) return fail(written.error || '同步 Caddy 配置失败');
-      invalidateNginxCachesForHost(serverSession.host);
+      if (lastNginxState && lastNginxState.serverHost === serverSession.host) {
+        lastNginxState = { ...lastNginxState, caddyDomains: written.domains || [], frpsHttpPort, at: Date.now() };
+      }
       invalidateCertScanCache(serverSession.host, serverSession.port);
       const dnsWarnings = await checkCaddyDnsWarnings(written.domains || []);
       return ok({
@@ -6151,11 +6188,12 @@ function crossConnectionPortClash(proxy, { excludeName = '', connId = '', exclud
     if (ng && (ng.installed || isCaddy || isExtGw)) {
       const gwLabel = isCaddy ? 'Caddy' : (isExtGw ? (ng.gatewayName || '外部网关') : 'nginx');
       const hasTls = Array.isArray(ng.certs) && ng.certs.length > 0;
+      const caddyHasDomains = isCaddy && Array.isArray(ng.caddyDomains) && ng.caddyDomains.length > 0;
       const httpsLive = ng.port443Free === false;
       const httpLive = ng.port80Free === false;
-      if (isCaddy || isExtGw || httpsLive || (ng.proxyConfigured && hasTls)) out.push({ port: 443, proto: 'tcp', label: gwLabel });
+      if (caddyHasDomains || isExtGw || httpsLive || (ng.proxyConfigured && hasTls)) out.push({ port: 443, proto: 'tcp', label: gwLabel });
       else out.push({ port: 443, proto: 'tcp', label: gwLabel, optional: true });
-      if (isCaddy || isExtGw || httpLive || ng.proxyConfigured) out.push({ port: 80, proto: 'tcp', label: gwLabel });
+      if (caddyHasDomains || isExtGw || httpLive || ng.proxyConfigured) out.push({ port: 80, proto: 'tcp', label: gwLabel });
       else out.push({ port: 80, proto: 'tcp', label: gwLabel, optional: true });
     }
     return out;
