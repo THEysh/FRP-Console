@@ -1935,12 +1935,12 @@ async function refreshServerInfo(force = false) {
   if (!S.server.connected || S.server.rechecking) return;
   const now = Date.now();
   if (!force && now - (S.server.infoAt || 0) < 30000) return;
-  const seq = S.server.seq;
+  const epoch = S.server.epoch;
   const sid = S.server.sessionServerId;
   S.server.rechecking = true;
   try {
     const res = await FRP.serverRecheck();
-    if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
+    if (S.server.epoch !== epoch || S.server.sessionServerId !== sid || !S.server.connected) return;
     if (!res || !res.ok || !res.data) return;
     const next = res.data.info || null;
     if (!next) return;
@@ -1953,7 +1953,7 @@ async function refreshServerInfo(force = false) {
      * 否则「配置文件」卡片里还是连接时那份旧内容。 */
     if (res.data.drifted) {
       const snap = await FRP.serverState();
-      if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
+      if (S.server.epoch !== epoch || S.server.sessionServerId !== sid || !S.server.connected) return;
       if (snap && snap.ok && snap.data) {
         applyServerState(snap.data, serverSeq());
         if (S.view === 'server') renderServer(true);
@@ -1968,7 +1968,7 @@ async function refreshServerInfo(force = false) {
 
 async function loadServerNginx(silent = false) {
   if (!S.server.connected) return;
-  const seq = S.server.seq;
+  const epoch = S.server.epoch;
   const sid = S.server.sessionServerId;
   if (!silent) S.server.nginx = { ...(S.server.nginx || {}), loading: true };
   if (S.view === 'server') renderServer(true);
@@ -1978,7 +1978,10 @@ async function loadServerNginx(silent = false) {
   } catch (e) {
     res = { ok: false, error: '读取 nginx 状态失败：' + String((e && e.message) || e) };
   }
-  if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
+  /* 用会话代次 epoch + sessionServerId 判过期（只在切服/断开/重连时递增），
+   * 不能用 S.server.seq：后台 inspect 完成后推 server:session-changed 会调 loadServerState() 推高 seq，
+   * 若拿 seq 比对会把正在飞的 nginx/firewall 检测结果吞掉，导致卡片永久卡在「检测中…」。 */
+  if (S.server.epoch !== epoch || S.server.sessionServerId !== sid || !S.server.connected) return;
   S.server.nginxReady = true;
   if (res && res.ok) {
     S.server.nginx = { ...(S.server.nginx || {}), ...res.data, loading: false };
@@ -1994,16 +1997,16 @@ async function loadServerNginx(silent = false) {
 async function loadServerNginxHealth({ force = false, silent = true } = {}) {
   if (!S.server.connected) return;
   if (S.server.nginxHealthBusy) return;
-  const seq = S.server.seq;
+  const epoch = S.server.epoch;
   const sid = S.server.sessionServerId;
   S.server.nginxHealthBusy = true;
   try {
     const res = await FRP.serverNginxHealth({ force });
-    if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
+    if (S.server.epoch !== epoch || S.server.sessionServerId !== sid || !S.server.connected) return;
     if (res && res.ok) S.server.nginxHealth = { ...res.data, error: '' };
     else if (res && !res.ok) S.server.nginxHealth = { error: res.error || '配置体检失败' };
   } catch (e) {
-    if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
+    if (S.server.epoch !== epoch || S.server.sessionServerId !== sid || !S.server.connected) return;
     S.server.nginxHealth = { error: String((e && e.message) || e) };
   } finally {
     S.server.nginxHealthBusy = false;
@@ -2012,7 +2015,7 @@ async function loadServerNginxHealth({ force = false, silent = true } = {}) {
 }
 async function loadServerFirewall(silent = false) {
   if (!S.server.connected) return;
-  const seq = S.server.seq;
+  const epoch = S.server.epoch;
   const sid = S.server.sessionServerId;
   if (!silent) S.server.firewall = { ...(S.server.firewall || {}), loading: true };
   if (S.view === 'server') renderServer(true);
@@ -2022,7 +2025,7 @@ async function loadServerFirewall(silent = false) {
   } catch (e) {
     res = { ok: false, error: '检测防火墙失败：' + String((e && e.message) || e) };
   }
-  if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
+  if (S.server.epoch !== epoch || S.server.sessionServerId !== sid || !S.server.connected) return;
   S.server.firewallReady = true;
   if (res && res.ok) {
     S.server.firewall = { ...(S.server.firewall || {}), ...res.data, loading: false };
@@ -2035,10 +2038,10 @@ async function loadServerFirewall(silent = false) {
 /* 一键配置宿主机 nginx 反代：遇 80/443 被外部网关或其它进程占用时绝不强杀、也不安装宿主机 nginx，
  * 直接刷新为对应共存指引，避免误伤 1Panel / Caddy / Traefik 等现有线上服务。 */
 async function runNginxSetup() {
-  const seq = S.server.seq;
+  const epoch = S.server.epoch;
   const sid = S.server.sessionServerId;
   const res = await FRP.serverNginxSetup();
-  if (S.server.seq !== seq || S.server.sessionServerId !== sid || !S.server.connected) return;
+  if (S.server.epoch !== epoch || S.server.sessionServerId !== sid || !S.server.connected) return;
   if (!res || !res.ok) { toastResult(res); return; }
   if (res.data && res.data.conflict) {
     const gw = res.data.gatewayName || '其它服务';
@@ -4859,7 +4862,8 @@ const SELFTEST_OK = '服务器就绪';
 async function runServerSelfTest() {
   const st = S.server.selftest || {};
   if (st.busy) return;
-  const seq = S.server.seq;
+  const epoch = S.server.epoch;
+  const sid = S.server.sessionServerId;
   const run = {
     busy: true,
     conclusion: '',
@@ -4871,11 +4875,11 @@ async function runServerSelfTest() {
   let aborted = false;
   try {
     for (const layer of SELFTEST_LAYERS) {
-      if (S.server.selftest !== run || S.server.seq !== seq) { aborted = true; return; }
+      if (S.server.selftest !== run || S.server.epoch !== epoch || S.server.sessionServerId !== sid) { aborted = true; return; }
       run.steps[layer] = { state: 'running' };
       renderSelfTest();
       const res = await FRP.serverSelfTest(layer).catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
-      if (S.server.selftest !== run || S.server.seq !== seq) { aborted = true; return; }
+      if (S.server.selftest !== run || S.server.epoch !== epoch || S.server.sessionServerId !== sid) { aborted = true; return; }
       const data = res && res.ok ? res.data : { ok: false, reason: res ? res.error : '检查失败' };
       const warnFlag = !!(res && res.ok && res.data && res.data.warn);
       run.steps[layer] = {
@@ -4899,7 +4903,7 @@ async function runServerSelfTest() {
       if (!aborted) run.conclusion = failure || SELFTEST_OK;
     }
   }
-  if (aborted || S.server.selftest !== run || S.server.seq !== seq) return;
+  if (aborted || S.server.selftest !== run || S.server.epoch !== epoch || S.server.sessionServerId !== sid) return;
   refreshServerInfo(true).catch(() => {});
   renderSelfTest();
   if (failure) {
