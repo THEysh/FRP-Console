@@ -8,7 +8,7 @@ const path = require('node:path');
 
 const { ServerSession } = require('../../src/main/ssh');
 const acme = require('../../src/main/acme');
-const frpsConfig = require('../../src/main/frpsConfig');
+const frpsConfig = require('../../src/main/frpsconfig');
 const config = require('../../src/main/config');
 
 test('P0-1: writeNginxProxyConfig() 原地复用宝塔/certbot 证书时写入真实 privkey.pem 路径', async () => {
