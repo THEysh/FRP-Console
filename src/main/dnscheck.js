@@ -28,6 +28,50 @@ const PROVIDERS = [
 ];
 
 const LOCAL_TIMEOUT_MS = 2500;
+
+/* Cloudflare 官方 IPv4 边缘代理段（https://www.cloudflare.com/ips-v4）。
+ * 未配置 Cloudflare API Token 时，也能据此识别「已开启橙云代理」而不再误报「没指向当前服务器」。 */
+const CF_IPV4_CIDRS = [
+  ['173.245.48.0', 20],
+  ['103.21.244.0', 22],
+  ['103.22.200.0', 22],
+  ['103.31.4.0', 22],
+  ['141.101.64.0', 18],
+  ['108.162.192.0', 18],
+  ['190.93.240.0', 20],
+  ['188.114.96.0', 20],
+  ['197.234.240.0', 22],
+  ['198.41.128.0', 17],
+  ['162.158.0.0', 15],
+  ['104.16.0.0', 13],
+  ['104.24.0.0', 14],
+  ['172.64.0.0', 13],
+  ['131.0.72.0', 22],
+];
+
+function ipv4ToInt(ip) {
+  const parts = String(ip || '').trim().split('.');
+  if (parts.length !== 4) return -1;
+  let n = 0;
+  for (const p of parts) {
+    const v = Number(p);
+    if (!Number.isInteger(v) || v < 0 || v > 255) return -1;
+    n = (n * 256) + v;
+  }
+  return n >>> 0;
+}
+
+const CF_IPV4_RANGES = CF_IPV4_CIDRS.map(([base, bits]) => {
+  const mask = bits === 0 ? 0 : ((0xffffffff << (32 - bits)) >>> 0);
+  return [(ipv4ToInt(base) & mask) >>> 0, mask];
+});
+
+function isCloudflareIp(ip) {
+  if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(String(ip || '').trim())) return false;
+  const n = ipv4ToInt(ip);
+  if (n < 0) return false;
+  return CF_IPV4_RANGES.some(([net, mask]) => ((n & mask) >>> 0) === net);
+}
 const DOH_TIMEOUT_MS = 5000;
 
 /* ------------------------------------------------------------------ */
@@ -294,7 +338,9 @@ function judgeResolution({ sources, serverAddr, cfRecord = null, name = '' }) {
   const server = String(serverAddr || '').trim();
   const matchesServer = !!(server && IPV4.test(server) && (publicAddrs.includes(server) || localAddrs.includes(server)));
   const nxdomainEverywhere = list.length > 0 && list.every((s) => !s.ok && /NXDOMAIN|ENOTFOUND|不存/.test(String(s.error || '')));
-  const proxied = !!(cfRecord && cfRecord.proxied);
+  const allResolvedAddrs = [...new Set([...publicAddrs, ...localAddrs])];
+  const proxiedByIp = allResolvedAddrs.length > 0 && allResolvedAddrs.every((ip) => isCloudflareIp(ip));
+  const proxied = !!(cfRecord && cfRecord.proxied) || proxiedByIp;
 
   if (publicNx) {
     const staleAddrs = [...new Set([...localAddrs, ...authAddrs])];
@@ -347,12 +393,13 @@ function judgeResolution({ sources, serverAddr, cfRecord = null, name = '' }) {
       return {
         verdict: proxied ? 'proxied' : 'elsewhere',
         tone: proxied ? 'ok' : 'warn',
-        title: proxied ? '已解析（Cloudflare 代理开启，返回的是 CF 的 IP）' : '已解析，但没有指向当前服务器',
+        title: proxied ? '已解析（Cloudflare 橙云代理，返回的是 CF 边缘 IP）' : '已解析，但没有指向当前服务器',
         detail: proxied
-          ? `这条记录在 Cloudflare 里开着橙色云朵，公共 DNS 返回 ${(publicAddrs[0] || localAddrs[0])}（Cloudflare 边缘 IP），这是正常现象：流量会经 Cloudflare 回源到 ${server}。`
-          : `解析结果是 ${[...new Set([...publicAddrs, ...localAddrs])].join('、')}，当前服务器是 ${server}。要么 A 记录写错了，要么 DNS 还没传播完。`,
-        addrs: [...new Set([...publicAddrs, ...localAddrs])],
+          ? `这条域名已开启 Cloudflare 橙云代理，公共 DNS 返回 ${allResolvedAddrs.join('、')}（Cloudflare 边缘 IP），流量会经 CF 回源到 ${server}。注意：若使用 Caddy 自动 HTTPS 首次出证，建议先临时切灰云（仅 DNS）等出证后再开回橙云（SSL/TLS 模式选 Full strict）。`
+          : `解析结果是 ${allResolvedAddrs.join('、')}，当前服务器是 ${server}。要么 A 记录写错了，要么 DNS 还没传播完。`,
+        addrs: allResolvedAddrs,
         matchesServer,
+        proxied,
       };
     }
     if (matchesServer) {
@@ -457,5 +504,6 @@ module.exports = {
   mergeRecords,
   apexOf,
   extractSoaMinTtl,
+  isCloudflareIp,
   TYPE_NAME,
 };

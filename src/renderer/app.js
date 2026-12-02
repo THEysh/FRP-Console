@@ -5683,12 +5683,15 @@ function domainWizardHtml() {
   // 证书已覆盖，但还没部署到服务器 nginx 时，https://域名 实际访问不了，向导要提示。
   const certNginxPending = !!(coveringCert && !(coveringCert.nginx && coveringCert.nginx.ok));
 
-  const dnsOk = !!(dns && (dns.resolved || []).length && dns.pointsToServer);
-  const dnsResolvedOther = !!(dns && (dns.resolved || []).length && !dns.pointsToServer);
+  const dnsProxied = !!(dns && dns.verdict === 'proxied');
+  const dnsOk = !!(dns && (dns.resolved || []).length && (dns.pointsToServer || dnsProxied));
+  const dnsResolvedOther = !!(dns && (dns.resolved || []).length && !dns.pointsToServer && !dnsProxied);
+  const caddyActive = !!(S.server && S.server.nginx && S.server.nginx.gatewayMode === 'managed-caddy')
+    || (((S.certs.server || {}).certs) || []).some((c) => c && c.source === 'caddy');
 
-  const step1 = hasToken ? 'ok' : 'warn';
+  const step1 = hasToken || caddyActive ? 'ok' : 'warn';
   const step2 = dns ? (dnsOk ? 'ok' : 'warn') : 'idle';
-  const step3 = domain ? (certCovers && !certNginxPending ? 'ok' : 'warn') : 'idle';
+  const step3 = domain ? (certCovers && !certNginxPending ? 'ok' : (caddyActive && !domain.startsWith('*.') ? 'ok' : 'warn')) : 'idle';
   const step4 = 'idle'; // 填进代理在代理页完成，这里只做跳转提示
 
   return `
@@ -5702,8 +5705,12 @@ function domainWizardHtml() {
         <div class="dw-step ${step1}">
           <span class="dw-dot">${step1 === 'ok' ? '✓' : '1'}</span>
           <div class="dw-body">
-            <strong>配置 DNS 验证渠道</strong>
-            <span>${hasToken ? '已配置 Cloudflare：域名解析、签发、续期都能自动完成。' : '配好 Cloudflare token 后，下面几步都能自动做；也可以先跳过（手动 DNS，只是不能一键建解析和自动续期）。'}</span>
+            <strong>配置 DNS 验证渠道${caddyActive && !hasToken ? ' <span class="badge green">Caddy 模式可跳过</span>' : ''}</strong>
+            <span>${hasToken
+              ? '已配置 Cloudflare：域名解析、签发、续期都能自动完成。'
+              : (caddyActive
+                ? '当前已启用 Caddy 自动 HTTPS：普通域名无需 Cloudflare Token，可直接跳到第 2 步（在域名商配好 A 记录后，去「代理映射」添加域名并同步到 Caddy 即可自动出证）。仅在需要通配符证书（*.域名）时才需填写下方 Token。'
+                : '配好 Cloudflare token 后，下面几步都能自动做；也可以先跳过（手动 DNS，只是不能一键建解析和自动续期）。')}</span>
             <div class="dw-inline-form">
               <select class="select" id="cert-dns-provider">
                 <option value="" ${!provider ? 'selected' : ''}>未配置</option>
@@ -5728,9 +5735,9 @@ function domainWizardHtml() {
                   <li>点<strong>「复制」</strong>拿到 Token，粘贴到上方输入框，依次点击<strong>「保存」</strong>和<strong>「验证」</strong>（显示绿字即成功）。</li>
                 </ol>
                 <div style="margin-top:6px;font-size:11px;opacity:.78">安全说明：Token 仅使用 Windows DPAPI 加密保存在本机，不会写入任何配置文件、不会上传，也绝不会出现在日志里。</div>`;
-              if (hasToken) {
+              if (hasToken || caddyActive) {
                 return `<details style="margin-top:6px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:rgba(0,0,0,.16)">
-                  <summary style="cursor:pointer;font-size:11.5px;color:var(--text-2)">需要更换或重新创建 Token？展开查看 4 步获取指引</summary>
+                  <summary style="cursor:pointer;font-size:11.5px;color:var(--text-2)">${hasToken ? '需要更换或重新创建 Token？展开查看 4 步获取指引' : '需要签通配符证书（*.域名）？展开查看 Cloudflare Token 获取指引'}</summary>
                   <div style="margin-top:8px">${guideInner}</div>
                 </details>`;
               }
@@ -5744,7 +5751,8 @@ function domainWizardHtml() {
           <div class="dw-body">
             <strong>域名解析到服务器</strong>
             <span>${dns
-              ? (dnsOk ? `已解析到服务器（${esc((dns.resolved || []).join(', '))}），公网能访问。`
+              ? (dnsProxied ? `已解析到 Cloudflare 橙云代理（${esc((dns.resolved || []).join(', '))}）。注意：若使用 Caddy 自动 HTTPS 首次申请证书，建议先在 Cloudflare 临时切灰云（仅 DNS）出证后再开回橙云（SSL 模式选 Full strict）。`
+                : dnsOk ? `已解析到服务器（${esc((dns.resolved || []).join(', '))}），公网能访问。`
                 : dnsResolvedOther ? `已解析到 ${esc((dns.resolved || []).join(', '))}，但没指向当前服务器。`
                 : `还没解析${dns.error ? `（${esc(dns.error)}）` : ''}，公网访问不到。`)
               : '填好上面的域名后点「检测解析」。'}</span>
@@ -5765,18 +5773,23 @@ function domainWizardHtml() {
         <div class="dw-step ${step3}">
           <span class="dw-dot">${step3 === 'ok' ? '✓' : (step3 === 'warn' ? '!' : '3')}</span>
           <div class="dw-body">
-            <strong>签发证书</strong>
+            <strong>签发证书${caddyActive && !hasToken ? ' <span class="badge green">Caddy 自动托管</span>' : ''}</strong>
             <span>${domain
               ? (certCovers
                   ? (certNginxPending
                       ? `已有证书覆盖 ${esc(domain)}，但还没部署到服务器 nginx —— 到下方证书列表点「部署到 nginx」，之后 https://${esc(domain)} 才能访问。`
                       : `已有证书覆盖 ${esc(domain)}（见下方列表，可直接填进代理）。`)
-                  : `还没有覆盖 ${esc(domain)} 的证书，在下面签发一张。`)
-              : 'DNS 就绪后，在这里签发。'}</span>
+                  : (caddyActive && !domain.startsWith('*.')
+                      ? `当前已启用 Caddy 自动 HTTPS，普通域名 ${esc(domain)} 无需在此手动签发：在「代理映射」添加该域名后同步到 Caddy 即可自动申请并 24h 续期。`
+                      : `还没有覆盖 ${esc(domain)} 的证书，在下面签发一张。`))
+              : (caddyActive ? '普通域名由 Caddy 自动出证，无需在此手动签发；如需通配符（*.域名）再走下方 DNS-01 签发。' : 'DNS 就绪后，在这里签发。')}</span>
             <div class="dw-inline-form">
               <input class="input" id="cert-domains" placeholder="example.com, *.example.com（逗号分隔）" value="${esc(w.domain || '')}" />
               <input class="input" id="cert-email" value="${esc(dnsCfg.acmeEmail || '')}" placeholder="联系邮箱（用于到期提醒）" />
               <button class="btn primary" type="button" data-act="certs.issue" ${S.certs.issuing ? 'disabled' : ''}>${S.certs.issuing ? '<span class="spinner-sm"></span>' : icon('shield')}<span>${S.certs.issuing ? '签发中，请稍候…' : '签发证书'}</span></button>
+              ${caddyActive && S.server.connected && S.server.nginx && S.server.nginx.gatewayMode === 'managed-caddy'
+                ? `<button class="btn" type="button" data-act="server.caddy.sync">${icon('reload')}<span>同步代理域名到 Caddy</span></button>`
+                : ''}
             </div>
             <span style="font-size:11px">第一项作为主域名；通配符填 <code>*.example.com</code>。签发的是 Let's Encrypt 正式证书（有效期 90 天，到期前会自动续期）。</span>
             ${domain ? '' : '<span style="font-size:11px" class="dw-need-domain">第 1 步还没填域名：这里也可以直接输入要签发的域名（上面的「检测解析」只影响解析结论，不影响签发本身）。</span>'}
@@ -7584,6 +7597,17 @@ async function handleAction(act, dataset, btn) {
         const domainsInput = $('#cert-domains') ? $('#cert-domains').value.trim() : '';
         if (!domainsInput) { toast('error', '请填写要签发的域名'); break; }
         const domains = domainsInput.split(/[,，\s]+/).map((d) => d.trim()).filter(Boolean);
+        const hasToken = !!((S.certs.dns || {}).hasToken);
+        const caddyActive = !!(S.server && S.server.nginx && S.server.nginx.gatewayMode === 'managed-caddy')
+          || (((S.certs.server || {}).certs) || []).some((c) => c && c.source === 'caddy');
+        if (!hasToken && caddyActive && domains.every((d) => !d.startsWith('*.'))) {
+          toast(
+            'info',
+            'Caddy 模式无需在此手动签发普通域名',
+            '直接去「代理映射」添加该域名代理，再到服务器页（或点上方按钮）同步到 Caddy 即可自动出证与续期；仅通配符 *.域名才需填写 Cloudflare Token。',
+          );
+          break;
+        }
         const email = $('#cert-email') ? $('#cert-email').value.trim() : '';
         // 记住邮箱（供下次进入与自动续期使用）
         try { await FRP.saveSettings({ acmeEmail: email }); } catch (_) { /* 不影响签发 */ }

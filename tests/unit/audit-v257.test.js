@@ -10,6 +10,7 @@ const { ServerSession } = require('../../src/main/ssh');
 const acme = require('../../src/main/acme');
 const frpsConfig = require('../../src/main/frpsconfig');
 const config = require('../../src/main/config');
+const dnscheck = require('../../src/main/dnscheck');
 
 test('P0-1: writeNginxProxyConfig() 原地复用宝塔/certbot 证书时写入真实 privkey.pem 路径', async () => {
   const session = new ServerSession();
@@ -140,4 +141,23 @@ test('P2: closeFirewallRules() 正确解析 iptables 冒号端口范围 8000:900
   assert.equal(res.ok, true);
   assert.deepEqual(res.removed, ['8000:9000/tcp']);
   assert.ok(cmds.some((c) => c.includes('--dport 8000:9000')));
+});
+
+test('dnscheck: 免 Token 自动识别 Cloudflare 橙云 IP 段并返回 proxied', () => {
+  assert.equal(dnscheck.isCloudflareIp('172.67.157.153'), true);
+  assert.equal(dnscheck.isCloudflareIp('104.21.33.19'), true);
+  assert.equal(dnscheck.isCloudflareIp('154.36.178.229'), false);
+  assert.equal(dnscheck.isCloudflareIp('8.148.198.61'), false);
+
+  const judged = dnscheck.judgeResolution({
+    name: 'www.theysh.cn',
+    serverAddr: '154.36.178.229',
+    sources: [
+      { id: 'cf', ok: true, status: 0, records: [{ type: 'A', value: '172.67.157.153' }, { type: 'A', value: '104.21.33.19' }] },
+      { id: 'local', ok: true, records: [{ type: 'A', value: '172.67.157.153' }] },
+    ],
+  });
+  assert.equal(judged.verdict, 'proxied');
+  assert.equal(judged.tone, 'ok');
+  assert.equal(judged.proxied, true);
 });
