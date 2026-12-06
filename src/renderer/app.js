@@ -8510,16 +8510,25 @@ function domainBadgeFix(label, text, tone, kind) {
 
 function vhostBadgeFor(type) {
   const settings = (S.state && S.state.settings) || {};
-  const serverSummary = S.server && S.server.summary;
-  if (type === 'http') {
+  const autoHttps = targetAutoHttpsInfo();
+  const useAutoHttp = type === 'https' && autoHttps.active && !currentProxyPlugin();
+  const effectiveType = useAutoHttp ? 'http' : type;
+  const connId = ($('#pf-target') ? $('#pf-target').value : '') || activeConnId();
+  const targetConn = connList().find((c) => c.id === connId) || null;
+  const targetHost = String((targetConn && (targetConn.host || targetConn.serverAddr)) || '').trim().toLowerCase();
+  const sessionHost = String((S.server && S.server.host) || '').trim().toLowerCase();
+  const sameServer = !targetHost || !sessionHost || targetHost === sessionHost;
+  const serverSummary = sameServer && S.server ? S.server.summary : null;
+  const gwSuffix = useAutoHttp ? `（由 ${autoHttps.isCaddy ? 'Caddy 443' : '443 反代'} 转发）` : '';
+  if (effectiveType === 'http') {
     if (serverSummary && typeof serverSummary.vhostHTTPPort === 'number') {
       return serverSummary.vhostHTTPPort
-        ? domainBadge('vhost', `服务器已开 HTTP 端口 ${serverSummary.vhostHTTPPort}`, 'ok')
-        : domainBadgeFix('vhost', 'frps 没开 vhostHTTPPort（nginx 反代的上游），http 代理会 502', 'bad', 'http');
+        ? domainBadge('vhost', `服务器已开 HTTP 端口 ${serverSummary.vhostHTTPPort}${gwSuffix}`, 'ok')
+        : domainBadgeFix('vhost', `frps 没开 vhostHTTPPort（${autoHttps.isCaddy ? 'Caddy' : 'nginx'} 反代的上游），代理会 502`, 'bad', 'http');
     }
-    return domainBadge('vhost', `按客户端设定 HTTP 端口 ${Number(settings.vhostHttpPort) || 80}`, '');
+    return domainBadge('vhost', `按客户端设定 HTTP 端口 ${Number(settings.vhostHttpPort) || 80}${gwSuffix}`, '');
   }
-  if (type === 'https') {
+  if (effectiveType === 'https') {
     if (serverSummary && typeof serverSummary.vhostHTTPSPort === 'number') {
       return serverSummary.vhostHTTPSPort
         ? domainBadge('vhost', `服务器已开 HTTPS 端口 ${serverSummary.vhostHTTPSPort}`, 'ok')
