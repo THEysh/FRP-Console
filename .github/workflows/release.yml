@@ -201,27 +201,30 @@ jobs:
           generate_release_notes: true
           draft: false
 
+      - name: 检出 S3 上传脚本
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/upload-s3.cjs
+
       - name: 同步自动更新产物到雨云对象存储（可选国内加速源，失败不影响发版）
         continue-on-error: true
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.ROS_ACCESS_KEY }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.ROS_SECRET_KEY }}
-          AWS_DEFAULT_REGION: cn-nb1
+          ROS_ACCESS_KEY: ${{ secrets.ROS_ACCESS_KEY }}
+          ROS_SECRET_KEY: ${{ secrets.ROS_SECRET_KEY }}
           ROS_ENDPOINT: ${{ secrets.ROS_ENDPOINT }}
           ROS_BUCKET: ${{ secrets.ROS_BUCKET }}
         run: |
-          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ] || [ -z "$ROS_ENDPOINT" ] || [ -z "$ROS_BUCKET" ]; then
+          if [ -z "$ROS_ACCESS_KEY" ] || [ -z "$ROS_SECRET_KEY" ] || [ -z "$ROS_ENDPOINT" ] || [ -z "$ROS_BUCKET" ]; then
             echo "::notice::未配置 ROS_* Secrets，跳过雨云同步（客户端将自动使用 GitHub 官方源）"
             exit 0
           fi
           shopt -s nullglob
+          # 使用自研零依赖 SigV4 脚本上传（规避 aws-cli v2.23+ CRC32 校验头与 ACL 兼容问题）
           # 先上传安装包与 blockmap，最后上传 latest*.yml，确保客户端拉到 yml 时安装包已就绪
           for f in release-assets/FRP-Console-Setup-*.exe release-assets/FRP-Console-*.AppImage release-assets/*.blockmap; do
-            echo "Uploading $(basename "$f")..."
-            aws s3 cp "$f" "s3://${ROS_BUCKET}/releases/$(basename "$f")" --endpoint-url "$ROS_ENDPOINT" --acl public-read
+            node tools/upload-s3.cjs put "$f" "releases/$(basename "$f")"
           done
           for yml in release-assets/latest.yml release-assets/latest-linux*.yml; do
-            echo "Uploading $(basename "$yml")..."
-            aws s3 cp "$yml" "s3://${ROS_BUCKET}/releases/$(basename "$yml")" --endpoint-url "$ROS_ENDPOINT" --acl public-read --cache-control "no-cache, max-age=60"
+            node tools/upload-s3.cjs put "$yml" "releases/$(basename "$yml")" "--cache-control=no-cache, max-age=60"
           done
           echo "雨云对象存储同步完成：${ROS_BUCKET}/releases/"
