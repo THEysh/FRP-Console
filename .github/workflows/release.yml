@@ -52,8 +52,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y rpm
 
-      - name: 准备内置 frpc（${{ matrix.platform }}-${{ matrix.arch }}）
-        run: node tools/fetch-frpc.cjs --platform=${{ matrix.platform }} --arch=${{ matrix.arch }} --force
+      - name: 准备内置 frpc（${{ matrix.platform }}-${{ matrix.arch }}）与双架构 frps.gz
+        run: |
+          node tools/fetch-frpc.cjs --platform=${{ matrix.platform }} --arch=${{ matrix.arch }} --force
+          node tools/fetch-frps.cjs
 
       # ---------------- Windows x64 ----------------
       - name: 打包 Windows NSIS 安装包
@@ -144,6 +146,9 @@ jobs:
       - name: 静态检查与单元测试
         run: npm run test
 
+      - name: 准备内置双架构 frps.gz
+        run: node tools/fetch-frps.cjs
+
       - name: 打包 macOS arm64（dmg / zip，未签名）
         shell: bash
         env:
@@ -195,3 +200,28 @@ jobs:
           files: release-assets/*
           generate_release_notes: true
           draft: false
+
+      - name: 同步自动更新产物到雨云对象存储（可选国内加速源，失败不影响发版）
+        continue-on-error: true
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.ROS_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.ROS_SECRET_KEY }}
+          AWS_DEFAULT_REGION: cn-nb1
+          ROS_ENDPOINT: ${{ secrets.ROS_ENDPOINT }}
+          ROS_BUCKET: ${{ secrets.ROS_BUCKET }}
+        run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ] || [ -z "$ROS_ENDPOINT" ] || [ -z "$ROS_BUCKET" ]; then
+            echo "::notice::未配置 ROS_* Secrets，跳过雨云同步（客户端将自动使用 GitHub 官方源）"
+            exit 0
+          fi
+          shopt -s nullglob
+          # 先上传安装包与 blockmap，最后上传 latest*.yml，确保客户端拉到 yml 时安装包已就绪
+          for f in release-assets/FRP-Console-Setup-*.exe release-assets/FRP-Console-*.AppImage release-assets/*.blockmap; do
+            echo "Uploading $(basename "$f")..."
+            aws s3 cp "$f" "s3://${ROS_BUCKET}/releases/$(basename "$f")" --endpoint-url "$ROS_ENDPOINT" --acl public-read
+          done
+          for yml in release-assets/latest.yml release-assets/latest-linux*.yml; do
+            echo "Uploading $(basename "$yml")..."
+            aws s3 cp "$yml" "s3://${ROS_BUCKET}/releases/$(basename "$yml")" --endpoint-url "$ROS_ENDPOINT" --acl public-read --cache-control "no-cache, max-age=60"
+          done
+          echo "雨云对象存储同步完成：${ROS_BUCKET}/releases/"

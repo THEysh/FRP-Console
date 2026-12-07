@@ -17,6 +17,11 @@ const { app } = require('electron');
  */
 
 const RELEASE_PAGE = 'https://github.com/THEysh/FRP-Console/releases/latest';
+/* 国内加速更新源（雨云对象存储，仅作加速；桶过期/超流/不可达时自动无感回落到 GitHub 官方源）。 */
+const MIRROR_FEED_URL = 'https://frp-console.cn-nb1.rains3.com/releases';
+const MIRROR_FEED = { provider: 'generic', url: MIRROR_FEED_URL };
+const GITHUB_FEED = { provider: 'github', owner: 'THEysh', repo: 'FRP-Console' };
+const MIRROR_CHECK_TIMEOUT_MS = 6000;
 /* 检查更新的超时上限：超过就按网络失败处理，别让界面一直转圈 */
 const CHECK_TIMEOUT_MS = 20000;
 
@@ -28,6 +33,8 @@ let beforeInstall = async () => {};
  * 否则一次“检查失败”的 error 也会让界面放行下载，downloadUpdate() 拿不到
  * updateInfo 只会抛更难懂的错误。 */
 let availableVersion = '';
+let activeSource = 'mirror'; // 'mirror' | 'github'
+let suppressError = false;
 /* 防止下载进度条在分片/差量更新并发回报时出现瞬间回退；当差量回退到全量下载导致 total 明显变大时重置。 */
 let downloadHighPercent = 0;
 let downloadLastTotal = 0;
@@ -38,6 +45,7 @@ let status = {
   reason: '',
   currentVersion: '',
   version: '',
+  source: '',
   percent: 0,
   transferred: 0,
   total: 0,
@@ -145,23 +153,27 @@ function init({ onStatus: statusCallback, beforeInstall: hook } = {}) {
     availableVersion = (info && info.version) || '';
     downloadHighPercent = 0;
     downloadLastTotal = 0;
+    const srcLabel = activeSource === 'mirror' ? '国内加速源' : 'GitHub 官方源';
     emit({
       state: 'available',
       supported: true,
       reason: '',
       version: availableVersion,
+      source: srcLabel,
       percent: 0,
       checkedAt: Date.now(),
-      message: `发现新版本 v${availableVersion}`,
+      message: `发现新版本 v${availableVersion}（${srcLabel}）`,
     });
   });
   autoUpdater.on('update-not-available', (info) => {
     availableVersion = '';
+    const srcLabel = activeSource === 'mirror' ? '国内加速源' : 'GitHub 官方源';
     emit({
       state: 'uptodate',
       supported: true,
       reason: '',
       version: (info && info.version) || app.getVersion(),
+      source: srcLabel,
       checkedAt: Date.now(),
       message: '已是最新版本',
     });
@@ -199,10 +211,24 @@ function init({ onStatus: statusCallback, beforeInstall: hook } = {}) {
   autoUpdater.on('error', (e) => {
     downloadHighPercent = 0;
     downloadLastTotal = 0;
+    if (suppressError) return;
     emit({ state: 'error', message: explain(e) });
   });
 
   return emit({ state: 'idle', supported: true, reason: '', message: '尚未检查更新' });
+}
+
+function runCheckWithTimeout(timeoutMs) {
+  let timer = null;
+  return Promise.race([
+    autoUpdater.checkForUpdates(),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('ETIMEDOUT')), timeoutMs);
+      if (timer.unref) timer.unref();
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 async function check() {
@@ -210,23 +236,31 @@ async function check() {
   if (!status.supported) return snapshot();
   if (status.state === 'checking' || status.state === 'downloading') return snapshot();
   emit({ state: 'checking', message: '正在检查更新…', percent: 0 });
-  /* 网络卡住时 checkForUpdates() 可能挂很久，界面会一直停在“检查中…”且无法重试。
-   * 加一层 20 秒超时，超时按网络错误处理。 */
-  let timer = null;
+
+  /* 第一优先：雨云对象存储国内加速源（6 秒短超时）；
+   * 若桶过期、超流（403/404/5xx）或超时，静默切换至 GitHub 官方源，绝不影响正常更新。 */
+  let mirrorOk = false;
   try {
-    await Promise.race([
-      autoUpdater.checkForUpdates(),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('ETIMEDOUT')), CHECK_TIMEOUT_MS);
-        if (timer.unref) timer.unref();
-      }),
-    ]);
+    activeSource = 'mirror';
+    suppressError = true;
+    autoUpdater.setFeedURL(MIRROR_FEED);
+    await runCheckWithTimeout(MIRROR_CHECK_TIMEOUT_MS);
+    mirrorOk = status.state === 'available' || status.state === 'uptodate';
+  } catch (e) {
+    console.log(`[update] 国内加速源检查失败，将回落到 GitHub 官方源：${(e && e.message) || e}`);
+  } finally {
+    suppressError = false;
+  }
+  if (mirrorOk) return snapshot();
+
+  emit({ state: 'checking', message: '国内加速源不可用，正在切换 GitHub 官方源检查…', percent: 0 });
+  try {
+    activeSource = 'github';
+    autoUpdater.setFeedURL(GITHUB_FEED);
+    await runCheckWithTimeout(CHECK_TIMEOUT_MS);
   } catch (e) {
     emit({ state: 'error', message: explain(e) });
-  } finally {
-    if (timer) clearTimeout(timer);
   }
-  // 事件回调已经把最终状态写进去了，这里只等它落定
   return snapshot();
 }
 
@@ -235,7 +269,36 @@ async function download() {
   if (!status.supported) return snapshot();
   // 只认“确认过的新版本”：检查失败留下的 error 不该放行下载
   if (!availableVersion || status.state === 'downloading') return snapshot();
-  emit({ state: 'downloading', percent: 0, message: '正在连接更新服务器…' });
+  const srcLabel = activeSource === 'mirror' ? '国内加速源' : 'GitHub 官方源';
+  emit({ state: 'downloading', percent: 0, message: `正在连接${srcLabel}…` });
+  if (activeSource === 'mirror') {
+    let mirrorErr = null;
+    try {
+      suppressError = true;
+      await autoUpdater.downloadUpdate();
+      return snapshot();
+    } catch (e) {
+      mirrorErr = e;
+      console.log(`[update] 国内加速源下载失败，自动切换 GitHub 官方源重试：${(e && e.message) || e}`);
+    } finally {
+      suppressError = false;
+    }
+    if (mirrorErr) {
+      downloadHighPercent = 0;
+      downloadLastTotal = 0;
+      emit({ state: 'downloading', percent: 0, source: 'GitHub 官方源', message: '国内加速源下载中断，正在切换 GitHub 官方源重试…' });
+      try {
+        activeSource = 'github';
+        autoUpdater.setFeedURL(GITHUB_FEED);
+        await runCheckWithTimeout(CHECK_TIMEOUT_MS);
+        if (!availableVersion) return snapshot();
+        await autoUpdater.downloadUpdate();
+      } catch (e) {
+        emit({ state: 'error', message: explain(e) });
+      }
+      return snapshot();
+    }
+  }
   try {
     await autoUpdater.downloadUpdate();
   } catch (e) {

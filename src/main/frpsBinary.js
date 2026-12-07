@@ -27,6 +27,14 @@ const { ensureDir } = require('./util');
 const FRP_VERSION = '0.61.0';
 const MAX_REDIRECTS = 5;
 
+/* 官方 frp_0.61.0 压缩包 SHA-256 常量：无论走内置加速镜像还是 GitHub 直连，
+ * 必须与官方哈希一字不差才放行，彻底防镜像篡改，且省去一次远程拉取 checksums.txt。 */
+const OFFICIAL_SHA256 = {
+  amd64: '720a9fe2a3299346572544909a78c023344c88bde13c55b921e298e8c5ded21f',
+  arm64: '8d54b8faae5df02268bd784f78a155494893c6eb00070a185022198c1997ec7f',
+};
+const BUILTIN_MIRRORS = ['https://ghfast.top', 'https://gh-proxy.com'];
+
 /* 可选镜像前缀（例如 https://ghproxy.net/），给连不上 GitHub 的人留个口子，
  * 但只允许 https：http 镜像会把下载链路降级成明文，可被中间人替换。 */
 function mirrorPrefix() {
@@ -69,12 +77,30 @@ function cacheDir(arch) {
   return path.join(app.getPath('userData'), 'frps-cache', `frp_${FRP_VERSION}_linux_${arch}`);
 }
 
+/* 内置或缓存的压缩 frps.gz 候选路径（优先于裸二进制，直接 6.5 MB SFTP 上传）。 */
+function localGzCandidates(arch) {
+  const relRes = path.join('resources', 'frps', `linux-${arch}`, 'frps.gz');
+  const relVendor = path.join('vendor', 'frps', `linux-${arch}`, 'frps.gz');
+  const list = [];
+  if (app && app.isPackaged) list.push(path.join(process.resourcesPath, 'frps', `linux-${arch}`, 'frps.gz'));
+  try {
+    if (app && typeof app.getAppPath === 'function') {
+      list.push(path.join(app.getAppPath(), relVendor));
+      list.push(path.join(app.getAppPath(), relRes));
+    }
+  } catch { /* app 尚未 ready */ }
+  list.push(path.join(path.dirname(process.execPath), relRes));
+  try { list.push(path.join(cacheDir(arch), 'frps.gz')); } catch { /* ignore */ }
+  return list;
+}
+
 /* 允许手动放二进制的位置，从近到远。 */
 function localCandidates(arch) {
   const rel = path.join('resources', 'frps', `linux-${arch}`, 'frps');
-  const list = [path.join(cacheDir(arch), 'frps')];
-  if (app.isPackaged) list.push(path.join(process.resourcesPath, 'frps', `linux-${arch}`, 'frps'));
-  try { list.push(path.join(app.getAppPath(), rel)); } catch { /* app 尚未 ready */ }
+  const list = [];
+  try { list.push(path.join(cacheDir(arch), 'frps')); } catch { /* ignore */ }
+  if (app && app.isPackaged) list.push(path.join(process.resourcesPath, 'frps', `linux-${arch}`, 'frps'));
+  try { if (app && typeof app.getAppPath === 'function') list.push(path.join(app.getAppPath(), rel)); } catch { /* app 尚未 ready */ }
   list.push(path.join(path.dirname(process.execPath), rel));
   return list;
 }
@@ -252,41 +278,73 @@ async function ensure(arch, options = {}) {
     return { ok: false, error: `暂不支持服务器架构 ${arch || 'unknown'}，仅支持 amd64 / arm64` };
   }
 
+  for (const gzFile of localGzCandidates(arch)) {
+    if (isUsableFile(gzFile)) return { ok: true, path: gzFile, compressed: true, source: 'bundled' };
+  }
   for (const file of localCandidates(arch)) {
-    if (isUsableFile(file)) return { ok: true, path: file, source: 'local' };
+    if (isUsableFile(file)) return { ok: true, path: file, compressed: false, source: 'local' };
   }
 
   const dir = cacheDir(arch);
   if (!ensureDir(dir)) return { ok: false, error: `无法创建缓存目录：${dir}` };
 
-  const url = releaseUrl(arch);
+  const baseUrl = `https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_${FRP_VERSION}_linux_${arch}.tar.gz`;
+  const customMirror = mirrorPrefix();
+  const candidateUrls = [
+    ...(customMirror ? [`${customMirror}/${baseUrl}`] : []),
+    ...BUILTIN_MIRRORS.map((m) => `${m}/${baseUrl}`),
+    baseUrl,
+  ];
   const tmp = path.join(dir, `frp_${FRP_VERSION}_linux_${arch}.tar.gz`);
   const report = (text, percent) => { if (onProgress) { try { onProgress({ text, percent }); } catch { /* 窗口已关 */ } } };
 
-  report(`下载 frps（${arch}，约 18 MB）`, 1);
-  const got = await download(url, tmp, (received, total) => {
-    const mb = (received / 1048576).toFixed(1);
-    const totalMb = total ? (total / 1048576).toFixed(1) : '?';
-    // 下载占进度条最前面的一段（1 → 8），后面上传才是大头（12 → 60）。
-    const percent = total ? 1 + Math.round((received / total) * 7) : 4;
-    report(`下载 frps ${mb} / ${totalMb} MB`, Math.min(8, percent));
-  });
+  report(`下载 frps（${arch}，约 6.5 MB）`, 1);
+  let got = { ok: false, error: '未尝试下载' };
+  for (const url of candidateUrls) {
+    got = await download(url, tmp, (received, total) => {
+      const mb = (received / 1048576).toFixed(1);
+      const totalMb = total ? (total / 1048576).toFixed(1) : '?';
+      // 下载占进度条最前面的一段（1 → 8），后面上传才是大头（12 → 60）。
+      const percent = total ? 1 + Math.round((received / total) * 7) : 4;
+      report(`下载 frps ${mb} / ${totalMb} MB`, Math.min(8, percent));
+    });
+    if (got.ok) {
+      const expected = OFFICIAL_SHA256[arch] || '';
+      if (expected) {
+        try {
+          const actual = crypto.createHash('sha256').update(fs.readFileSync(tmp)).digest('hex');
+          if (actual !== expected) {
+            try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+            got = { ok: false, error: 'sha256 校验不匹配（已丢弃并切换下一个源）' };
+            continue;
+          }
+        } catch (e) {
+          got = { ok: false, error: `读取下载文件失败：${e.message}` };
+          continue;
+        }
+      }
+      break;
+    }
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
   if (!got.ok) {
     try { fs.unlinkSync(tmp); } catch { /* ignore */ }
     return { ok: false, error: `下载 frps 失败：${got.error}。${manualHint(arch)}` };
   }
 
-  /* 供应链防线：下载完先核对官方 sha256 再解压上传。校验和不符说明 tar.gz 被篡改或损坏，
-   * 绝不能把这种二进制上传到服务器以 root 运行。 */
-  const sumsUrl = checksumsUrl();
-  const sumsTmp = path.join(dir, `frp_${FRP_VERSION}_checksums.txt`);
-  const gotSums = await download(sumsUrl, sumsTmp);
-  const expected = gotSums.ok ? parseChecksum(sumsTmp, `frp_${FRP_VERSION}_linux_${arch}.tar.gz`) : '';
-  try { fs.unlinkSync(sumsTmp); } catch { /* ignore */ }
+  /* 若该架构未硬编码 SHA-256，仍回落到远程校验和文件核对。 */
+  let expected = OFFICIAL_SHA256[arch] || '';
   if (!expected) {
-    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
-    const why = gotSums.ok ? '校验和文件里找不到该架构的记录' : `下载校验和失败：${gotSums.error}`;
-    return { ok: false, error: `${why}。${manualHint(arch)}` };
+    const sumsUrl = checksumsUrl();
+    const sumsTmp = path.join(dir, `frp_${FRP_VERSION}_checksums.txt`);
+    const gotSums = await download(sumsUrl, sumsTmp);
+    expected = gotSums.ok ? parseChecksum(sumsTmp, `frp_${FRP_VERSION}_linux_${arch}.tar.gz`) : '';
+    try { fs.unlinkSync(sumsTmp); } catch { /* ignore */ }
+    if (!expected) {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      const why = gotSums.ok ? '校验和文件里找不到该架构的记录' : `下载校验和失败：${gotSums.error}`;
+      return { ok: false, error: `${why}。${manualHint(arch)}` };
+    }
   }
 
   let raw;
@@ -304,13 +362,13 @@ async function ensure(arch, options = {}) {
   try { fs.unlinkSync(tmp); } catch { /* ignore */ }
   if (!extracted.ok) return { ok: false, error: `${extracted.error}。${manualHint(arch)}` };
 
-  const target = path.join(dir, 'frps');
+  const gzTarget = path.join(dir, 'frps.gz');
   try {
-    fs.writeFileSync(target, extracted.data);
+    fs.writeFileSync(gzTarget, zlib.gzipSync(extracted.data, { level: 6 }));
   } catch (e) {
-    return { ok: false, error: `写入 ${target} 失败：${e.message}` };
+    return { ok: false, error: `写入 ${gzTarget} 失败：${e.message}` };
   }
-  return { ok: true, path: target, source: 'download' };
+  return { ok: true, path: gzTarget, compressed: true, source: 'download' };
 }
 
-module.exports = { FRP_VERSION, ensure, cacheDir, releaseUrl, checksumsUrl, mirrorPrefix, parseChecksum };
+module.exports = { FRP_VERSION, OFFICIAL_SHA256, ensure, cacheDir, localGzCandidates, releaseUrl, checksumsUrl, mirrorPrefix, parseChecksum };

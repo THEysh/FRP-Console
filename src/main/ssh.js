@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const { Client } = require('ssh2');
@@ -1090,13 +1091,29 @@ class ServerSession {
         remoteTmp = `/tmp/frps-console-frps-${Date.now()}`;
         rollback.remoteTmp = remoteTmp;
         if (cancel()) return abort();
-        /* 优先在本机 gzip 压缩后再 SFTP 上传（18 MB → ~6.5 MB，体积缩减 65%），传完远端解压；
-         * 压缩产物缓存到同目录 .gz 文件，后续再部署同架构机器免重复压缩。 */
+        /* 支持两种本地输入：
+         * 1) 已内置/缓存的压缩 frps.gz（~6.5 MB）：远端有 gzip 时直接上传解压，不写只读安装目录；
+         * 2) 裸 frps 二进制（~18 MB）：本机 gzip 压缩后再上传，缩减 65% 传输体积。 */
+        const alreadyGzip = /\.gz$/i.test(localBinary);
         let uploadSource = localBinary;
         let uploadDest = remoteTmp;
         let useGzip = false;
+        let localTempRaw = '';
         const hasGzip = firstLine((await this.exec('command -v gzip >/dev/null 2>&1 && echo yes || true', 5000)).stdout) === 'yes';
-        if (hasGzip) {
+        if (alreadyGzip) {
+          if (hasGzip) {
+            uploadSource = localBinary;
+            uploadDest = `${remoteTmp}.gz`;
+            useGzip = true;
+          } else {
+            // 极少数极简容器没有 gzip：本机临时解压后上传裸二进制
+            localTempRaw = path.join(os.tmpdir(), `frps-raw-${Date.now()}`);
+            fs.writeFileSync(localTempRaw, zlib.gunzipSync(fs.readFileSync(localBinary)));
+            uploadSource = localTempRaw;
+            uploadDest = remoteTmp;
+            useGzip = false;
+          }
+        } else if (hasGzip) {
           try {
             const gzPath = `${localBinary}.gz`;
             const binStat = fs.statSync(localBinary);
@@ -1119,15 +1136,20 @@ class ServerSession {
         report('upload', `上传 frps（${arch}${useGzip ? '，已压缩' : ''}，约 ${totalMbInit} MB）`, 12);
         let lastPercent = -1;
         let lastMb = -1;
-        const upload = await this.uploadFile(uploadSource, uploadDest, (transferred, total) => {
-          const percent = total ? 12 + Math.round((transferred / total) * 46) : 12;
-          const mb = (transferred / 1048576).toFixed(1);
-          const totalMb = Math.max(1, (total / 1048576)).toFixed(1);
-          if (percent === lastPercent && mb === lastMb) return;
-          lastPercent = percent;
-          lastMb = mb;
-          if (onProgress) { try { onProgress({ stage: 'upload', text: `上传 frps ${mb} / ${totalMb} MB`, percent }); } catch { /* ignore */ } }
-        });
+        let upload;
+        try {
+          upload = await this.uploadFile(uploadSource, uploadDest, (transferred, total) => {
+            const percent = total ? 12 + Math.round((transferred / total) * 46) : 12;
+            const mb = (transferred / 1048576).toFixed(1);
+            const totalMb = Math.max(1, (total / 1048576)).toFixed(1);
+            if (percent === lastPercent && mb === lastMb) return;
+            lastPercent = percent;
+            lastMb = mb;
+            if (onProgress) { try { onProgress({ stage: 'upload', text: `上传 frps ${mb} / ${totalMb} MB`, percent }); } catch { /* ignore */ } }
+          });
+        } finally {
+          if (localTempRaw) { try { fs.unlinkSync(localTempRaw); } catch { /* ignore */ } }
+        }
         if (cancel()) {
           if (useGzip) await this.exec(`rm -f ${shellQuote(uploadDest)} 2>/dev/null || true`, 5000).catch(() => {});
           return abort();

@@ -409,3 +409,47 @@ test('ServerSession.downloadFrpsOnServer() 校验参数与远端 SHA-256 下载�
   assert.match(capturedScript, /sha256sum/);
   assert.match(capturedScript, /--connect-timeout 8/);
 });
+
+test('frpsBinary 内置双架构官方 SHA-256 与 frps.gz 候选路径', () => {
+  const frpsBinary = require('../../src/main/frpsBinary');
+  assert.match(frpsBinary.OFFICIAL_SHA256.amd64, /^[0-9a-f]{64}$/);
+  assert.match(frpsBinary.OFFICIAL_SHA256.arm64, /^[0-9a-f]{64}$/);
+  const cands = frpsBinary.localGzCandidates('amd64');
+  assert.ok(cands.some((p) => p.endsWith('frps.gz')), '应包含 frps.gz 离线内置候选路径');
+});
+
+test('ServerSession.bootstrap() 直接上传内置 frps.gz 并在远端 gzip -dc 解压', async () => {
+  const zlib = require('node:zlib');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'frp-boot-gz-'));
+  const gzFile = path.join(tmpDir, 'frps.gz');
+  fs.writeFileSync(gzFile, zlib.gzipSync(Buffer.from('fake-frps-elf-binary')));
+  try {
+    const session = new ServerSession();
+    session.connected = true;
+    session.info = { arch: 'x86_64' };
+    session.detectSudo = async () => ({ ok: true, prefix: '' });
+    let uploadedSrc = '';
+    let uploadedDest = '';
+    let ranGunzip = false;
+    session.uploadFile = async (src, dest) => {
+      uploadedSrc = src;
+      uploadedDest = dest;
+      return { ok: true };
+    };
+    session.exec = async (cmd) => {
+      if (cmd.includes('command -v gzip')) return { ok: true, stdout: 'yes\n' };
+      if (cmd.includes('gzip -dc')) {
+        ranGunzip = true;
+        return { ok: false, stderr: 'stop-after-gunzip' };
+      }
+      return { ok: true, stdout: '' };
+    };
+    const res = await session.bootstrap({ content: 'bindPort = 7000\n', localBinary: gzFile });
+    assert.equal(uploadedSrc, gzFile, '应直接上传内置 .gz 文件而不写只读安装目录');
+    assert.match(uploadedDest, /\.gz$/, '远端临时目标应为 .gz');
+    assert.equal(ranGunzip, true, '上传后应在远端执行 gzip -dc 解压');
+    assert.equal(res.ok, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
