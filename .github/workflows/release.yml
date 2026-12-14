@@ -221,14 +221,47 @@ jobs:
           fi
           shopt -s nullglob
           uploaded=0
-          # 使用自研零依赖 SigV4 脚本上传（规避 aws-cli v2.23+ CRC32 校验头与 ACL 兼容问题）
-          # 先上传安装包与 blockmap，最后上传 latest*.yml，确保客户端拉到 yml 时安装包已就绪
-          for f in release-assets/FRP-Console-Setup-*.exe release-assets/FRP-Console-*.AppImage release-assets/*.blockmap; do
-            node tools/upload-s3.cjs put "$f" "releases/$(basename "$f")"
-            uploaded=$((uploaded + 1))
+          failed=0
+          # 使用自研零依赖 SigV4 脚本上传（内置 3 次重试 + 600s 超时）
+          # Windows 与 Linux 分组独立上传，先传安装包与 blockmap 再传对应 latest*.yml，互不连坐
+          win_ok=1
+          for f in release-assets/FRP-Console-Setup-*.exe release-assets/FRP-Console-Setup-*.exe.blockmap; do
+            if node tools/upload-s3.cjs put "$f" "releases/$(basename "$f")"; then
+              uploaded=$((uploaded + 1))
+            else
+              echo "::warning::Windows 产物上传失败：$(basename "$f")"
+              win_ok=0
+              failed=$((failed + 1))
+            fi
           done
-          for yml in release-assets/latest.yml release-assets/latest-linux*.yml; do
-            node tools/upload-s3.cjs put "$yml" "releases/$(basename "$yml")" "--cache-control=no-cache, max-age=60"
-            uploaded=$((uploaded + 1))
+          if [ "$win_ok" -eq 1 ] && [ -f release-assets/latest.yml ]; then
+            if node tools/upload-s3.cjs put "release-assets/latest.yml" "releases/latest.yml" "--cache-control=no-cache, max-age=60"; then
+              uploaded=$((uploaded + 1))
+            else
+              echo "::warning::latest.yml 上传失败"
+              failed=$((failed + 1))
+            fi
+          fi
+
+          linux_ok=1
+          for f in release-assets/FRP-Console-*.AppImage release-assets/FRP-Console-*.AppImage.blockmap; do
+            if node tools/upload-s3.cjs put "$f" "releases/$(basename "$f")"; then
+              uploaded=$((uploaded + 1))
+            else
+              echo "::warning::Linux 产物上传失败：$(basename "$f")"
+              linux_ok=0
+              failed=$((failed + 1))
+            fi
           done
-          echo "雨云对象存储同步完成：共上传 ${uploaded} 个文件到 ${ROS_BUCKET}/releases/"
+          if [ "$linux_ok" -eq 1 ]; then
+            for yml in release-assets/latest-linux*.yml; do
+              if node tools/upload-s3.cjs put "$yml" "releases/$(basename "$yml")" "--cache-control=no-cache, max-age=60"; then
+                uploaded=$((uploaded + 1))
+              else
+                echo "::warning::$(basename "$yml") 上传失败"
+                failed=$((failed + 1))
+              fi
+            done
+          fi
+          echo "雨云对象存储同步结束：成功 ${uploaded} 个，失败 ${failed} 个（目标 ${ROS_BUCKET}/releases/）"
+          [ "$failed" -eq 0 ]

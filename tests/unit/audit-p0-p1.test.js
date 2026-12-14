@@ -453,3 +453,10 @@ test('ServerSession.bootstrap() 直接上传内置 frps.gz 并在远端 gzip -dc
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('upload-s3.cjs encodeS3Key 保留路径斜杠并正确编码特殊字符', () => {
+  const { encodeS3Key, s3RequestWithRetry } = require('../../tools/upload-s3.cjs');
+  assert.equal(typeof s3RequestWithRetry, 'function');
+  assert.equal(encodeS3Key('/releases/FRP-Console-Setup-1.2.265-x64.exe'), 'releases/FRP-Console-Setup-1.2.265-x64.exe');
+  assert.equal(encodeS3Key('releases/file (1).yml'), 'releases/file%20%281%29.yml');
+});

@@ -47,7 +47,7 @@ function encodeS3Key(key) {
     .join('/');
 }
 
-function s3Request({ endpoint, bucket, accessKey, secretKey, region = 'cn-nb1', method, key, filePath = '', cacheControl = '' }) {
+function s3Request({ endpoint, bucket, accessKey, secretKey, region = 'cn-nb1', method, key, filePath = '', cacheControl = '', payloadHashOverride = '' }) {
   return new Promise((resolve, reject) => {
     const url = new URL(endpoint);
     const host = url.host;
@@ -55,7 +55,9 @@ function s3Request({ endpoint, bucket, accessKey, secretKey, region = 'cn-nb1', 
     const basePath = url.pathname.replace(/\/+$/, '');
     const reqPath = `${basePath}/${encodeURIComponent(bucket)}/${encodeS3Key(key)}`;
 
-    const prepare = filePath ? sha256File(filePath) : Promise.resolve(sha256Hex(Buffer.alloc(0)));
+    const prepare = payloadHashOverride
+      ? Promise.resolve(payloadHashOverride)
+      : (filePath ? sha256File(filePath) : Promise.resolve(sha256Hex(Buffer.alloc(0))));
     prepare.then((payloadHash) => {
       const now = new Date();
       const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
@@ -97,7 +99,7 @@ function s3Request({ endpoint, bucket, accessKey, secretKey, region = 'cn-nb1', 
         path: reqPath,
         method,
         headers: reqHeaders,
-        timeout: 180000,
+        timeout: 600000,
       }, (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
@@ -118,6 +120,27 @@ function s3Request({ endpoint, bucket, accessKey, secretKey, region = 'cn-nb1', 
       }
     }).catch(reject);
   });
+}
+
+async function s3RequestWithRetry(opts, maxAttempts = 3) {
+  const payloadHashOverride = opts.filePath ? await sha256File(opts.filePath) : '';
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await s3Request({ ...opts, payloadHashOverride });
+      if (res.status >= 200 && res.status < 300) return res;
+      const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
+      if (!retryable || attempt === maxAttempts) return res;
+      lastErr = new Error(`HTTP ${res.status}: ${res.body.slice(0, 200)}`);
+    } catch (e) {
+      lastErr = e;
+      if (attempt === maxAttempts) throw e;
+    }
+    const waitMs = attempt * 3000;
+    console.warn(`[upload-s3] 第 ${attempt}/${maxAttempts} 次失败（${lastErr.message}），${waitMs / 1000}s 后重试...`);
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+  throw lastErr || new Error('上传失败');
 }
 
 async function main() {
@@ -144,12 +167,14 @@ async function main() {
       process.exit(2);
     }
     const sizeMb = (fs.statSync(filePath).size / 1048576).toFixed(2);
-    const res = await s3Request({ endpoint, bucket, accessKey, secretKey, region, method: 'PUT', key, filePath, cacheControl });
+    const t0 = Date.now();
+    const res = await s3RequestWithRetry({ endpoint, bucket, accessKey, secretKey, region, method: 'PUT', key, filePath, cacheControl });
     if (res.status < 200 || res.status >= 300) {
       console.error(`PUT ${key} 失败 (HTTP ${res.status}): ${res.body.slice(0, 400)}`);
       process.exit(1);
     }
-    console.log(`✓ PUT ${key} (${sizeMb} MB) -> HTTP ${res.status}`);
+    const sec = ((Date.now() - t0) / 1000).toFixed(1);
+    console.log(`✓ PUT ${key} (${sizeMb} MB, ${sec}s) -> HTTP ${res.status}`);
     return;
   }
 
@@ -179,4 +204,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { s3Request, encodeS3Key };
+module.exports = { s3Request, s3RequestWithRetry, encodeS3Key };

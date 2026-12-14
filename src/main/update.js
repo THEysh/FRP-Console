@@ -238,20 +238,46 @@ async function check() {
   emit({ state: 'checking', message: '正在检查更新…', percent: 0 });
 
   /* 第一优先：雨云对象存储国内加速源（6 秒短超时）；
-   * 若桶过期、超流（403/404/5xx）或超时，静默切换至 GitHub 官方源，绝不影响正常更新。 */
-  let mirrorOk = false;
+   * - 若发现新版本（available），直接使用国内加速源；
+   * - 若返回「已是最新」（uptodate），再静默向 GitHub 官方源对账一次（6 秒短超时），
+   *   防止雨云某次同步失败或桶停更导致用户永远收不到新版本；
+   * - 若雨云不可达（桶过期/超流/超时），自动回落到 GitHub 官方源。 */
+  let mirrorState = '';
   try {
     activeSource = 'mirror';
     suppressError = true;
     autoUpdater.setFeedURL(MIRROR_FEED);
     await runCheckWithTimeout(MIRROR_CHECK_TIMEOUT_MS);
-    mirrorOk = status.state === 'available' || status.state === 'uptodate';
+    mirrorState = status.state;
   } catch (e) {
     console.log(`[update] 国内加速源检查失败，将回落到 GitHub 官方源：${(e && e.message) || e}`);
   } finally {
     suppressError = false;
   }
-  if (mirrorOk) return snapshot();
+  if (mirrorState === 'available') return snapshot();
+
+  if (mirrorState === 'uptodate') {
+    const mirrorSnap = snapshot();
+    try {
+      activeSource = 'github';
+      suppressError = true;
+      autoUpdater.setFeedURL(GITHUB_FEED);
+      await runCheckWithTimeout(MIRROR_CHECK_TIMEOUT_MS);
+      if (status.state === 'available') return snapshot();
+    } catch (e) {
+      console.log(`[update] GitHub 官方源对账未完成（保留国内源结果）：${(e && e.message) || e}`);
+    } finally {
+      suppressError = false;
+    }
+    activeSource = 'mirror';
+    return emit({
+      state: 'uptodate',
+      version: mirrorSnap.version,
+      source: mirrorSnap.source || '国内加速源',
+      checkedAt: Date.now(),
+      message: '已是最新版本',
+    });
+  }
 
   emit({ state: 'checking', message: '国内加速源不可用，正在切换 GitHub 官方源检查…', percent: 0 });
   try {
