@@ -704,6 +704,9 @@ function toggleMainWindow() {
  * macOS / Linux 仍走 Electron 自带实现。 */
 const RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 const STARTUP_APPROVED_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';
+/* 早期同时调过 Electron setLoginItemSettings，会在 Run 键下多写出一条按 appId 命名的重复项；
+ * Windows 下统一只维护 loginItemName() 这一条，读写/同步时顺手清掉旧重复键。 */
+const LEGACY_RUN_NAMES = ['cn.ysh.frp-console'];
 
 function loginItemCommand() {
   if (process.env.PORTABLE_EXECUTABLE_FILE) return { path: process.env.PORTABLE_EXECUTABLE_FILE, args: [] };
@@ -723,6 +726,22 @@ function quoteArg(value) {
 function loginItemCommandLine() {
   const cmd = loginItemCommand();
   return [quoteArg(cmd.path), ...cmd.args.map(quoteArg)].join(' ');
+}
+
+/* 核对注册表 Run 键里的值是否与当前 exe 命令行一致（不区分大小写；要求含空格路径带引号）：
+ * 换目录重装后（例如从 AppData 换到 C:\Program Files\frp\FRP-Console），旧路径虽然键还在，
+ * 但开机拉起的是已删除的旧 exe，必须判为失效以便启动时自动修复。 */
+function isLoginItemValueCurrent(rawData) {
+  const actual = String(rawData || '').trim().toLowerCase();
+  const expected = loginItemCommandLine().trim().toLowerCase();
+  if (!actual || !expected) return false;
+  if (actual === expected) return true;
+  // 无空格且无参数时，容忍外部工具给路径额外包了一层引号的情况
+  const cmd = loginItemCommand();
+  if ((!cmd.args || cmd.args.length === 0) && !/\s/.test(cmd.path)) {
+    return actual === `"${cmd.path.toLowerCase()}"`;
+  }
+  return false;
 }
 
 /* reg query 的值行长这样：  frp-console    REG_SZ    "C:\path\app.exe" "C:\dir" */
@@ -836,11 +855,12 @@ async function refreshLoginItemSnapshotAsync({ force = false, notifyChange = fal
       const name = loginItemName();
       const value = await regQueryValueAsync(RUN_KEY, name);
       if (!value) {
-        next = { registered: false, enabled: false, blocked: false, error: '' };
+        next = { registered: false, enabled: false, blocked: false, stale: false, error: '' };
       } else {
         const approved = await regQueryValueAsync(STARTUP_APPROVED_KEY, name);
         const disabled = parseStartupApprovedDisabled(approved);
-        next = { registered: true, enabled: !disabled, blocked: disabled, error: '' };
+        const current = isLoginItemValueCurrent(value.data);
+        next = { registered: true, enabled: !disabled && current, blocked: disabled, stale: !current, error: '' };
       }
     }
     const prev = loginItemCache.value;
@@ -957,19 +977,15 @@ async function applyLaunchAtLogin(enabled) {
     };
   }
 
-  /* 先走 Electron 自带的 setLoginItemSettings（干净、和其它平台一致）。
-   * 它不一定可靠：实测某些受限环境里调用完 Run 键里什么也没写、也不报错，
-   * 所以每次都读回来核对，没生效再自己写注册表兜底。 */
-  const cmd = loginItemCommand();
-  try {
-    app.setLoginItemSettings({ openAtLogin: !!enabled, path: cmd.path, args: cmd.args });
-  } catch {
-    /* 忽略：下面自己写 */
-  }
-  let state = await refreshLoginItemSnapshotAsync({ force: true });
-  if (state.enabled === !!enabled) return { ok: true, actual: state.enabled };
-
+  /* Windows 下统一直接维护 HKCU\...\Run\<loginItemName()>，不再混用 app.setLoginItemSettings：
+   * 后者会另外写入按 appId 命名的重复键（cn.ysh.frp-console），且在换目录重装后容易留下死路径。 */
   const name = loginItemName();
+  for (const legacy of LEGACY_RUN_NAMES) {
+    if (legacy && legacy.toLowerCase() !== name.toLowerCase()) {
+      await regRemoveValue(RUN_KEY, legacy);
+      await regRemoveValue(STARTUP_APPROVED_KEY, legacy);
+    }
+  }
   if (!enabled) {
     const removed = await regRemoveValue(RUN_KEY, name);
     await regRemoveValue(STARTUP_APPROVED_KEY, name);
@@ -991,7 +1007,7 @@ async function applyLaunchAtLogin(enabled) {
     }
   }
 
-  state = await refreshLoginItemSnapshotAsync({ force: true });
+  const state = await refreshLoginItemSnapshotAsync({ force: true });
   if (enabled && state.blocked) {
     return {
       ok: false,
