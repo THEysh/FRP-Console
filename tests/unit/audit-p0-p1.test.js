@@ -460,3 +460,26 @@ test('upload-s3.cjs encodeS3Key 保留路径斜杠并正确编码特殊字符', 
   assert.equal(encodeS3Key('/releases/FRP-Console-Setup-1.2.265-x64.exe'), 'releases/FRP-Console-Setup-1.2.265-x64.exe');
   assert.equal(encodeS3Key('releases/file (1).yml'), 'releases/file%20%281%29.yml');
 });
+
+test('normalizeServerProfile 与 mergeDuplicateServers 正确规范化并保留 gatewayMode / caddySyncedDomains', () => {
+  const { normalizeServerProfile, mergeDuplicateServers } = require('../../src/main/settings');
+  const p1 = normalizeServerProfile({
+    host: '8.137.92.155',
+    gatewayMode: 'managed-caddy',
+    caddySyncedDomains: [' Finder.Theysh.cn ', 'jellyfin.theysh.cn', 'finder.theysh.cn', ''],
+  });
+  assert.equal(p1.gatewayMode, 'managed-caddy');
+  assert.deepEqual(p1.caddySyncedDomains, ['finder.theysh.cn', 'jellyfin.theysh.cn']);
+
+  const bad = normalizeServerProfile({ host: '1.2.3.4', gatewayMode: 'invalid-mode', caddySyncedDomains: 'not-array' });
+  assert.equal(bad.gatewayMode, '');
+  assert.deepEqual(bad.caddySyncedDomains, []);
+
+  const merged = mergeDuplicateServers([
+    normalizeServerProfile({ id: 'a', host: '8.137.92.155', lastConnectedAt: 200 }),
+    normalizeServerProfile({ id: 'b', host: '8.137.92.155', lastConnectedAt: 100, gatewayMode: 'managed-caddy', caddySyncedDomains: ['finder.theysh.cn'] }),
+  ]);
+  assert.equal(merged.servers.length, 1);
+  assert.equal(merged.servers[0].gatewayMode, 'managed-caddy');
+  assert.deepEqual(merged.servers[0].caddySyncedDomains, ['finder.theysh.cn']);
+});

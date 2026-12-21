@@ -1055,7 +1055,8 @@ function proxiesKey() {
     flt: S.proxyConnFilter || '',
     /* 排序状态进 key（1.2.217），否则点表头不重绘 */
     sort: `${(S.proxySort || proxySortInitial).key}:${(S.proxySort || proxySortInitial).dir}`,
-    list: ((Array.isArray(s.proxiesAll) && s.proxiesAll.length ? s.proxiesAll : (s.proxies || []))).map((p) => [p.connectionId || '', p.name, p.type, p.status, p.statusError, p.publicAddress, p.localPort, p.health && p.health.ok, p.health && p.health.ms, p.health && p.health.reason]),
+    caddySyncing: S.caddySyncingConn || '',
+    list: ((Array.isArray(s.proxiesAll) && s.proxiesAll.length ? s.proxiesAll : (s.proxies || []))).map((p) => [p.connectionId || '', p.name, p.type, p.status, p.statusError, p.publicAddress, p.localPort, !!p.caddyPending, p.health && p.health.ok, p.health && p.health.ms, p.health && p.health.reason]),
   });
 }
 
@@ -1080,6 +1081,44 @@ function tunnelIdleNote(all) {
   return `<div class="note warn" style="margin-bottom:14px">${icon('alert')}<div>
     <strong>${names} 的隧道没有在运行</strong><br>
     对应服务器上的代理只是写进了 frpc.toml，还没注册到服务端，公网暂时访问不到。启动对应隧道后立即生效。
+    <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">${btns}</div>
+  </div></div>`;
+}
+
+/* 托管 Caddy 模式下，有域名尚未写入服务器 Caddyfile 时在代理页顶部直接提示并给一键同步。 */
+function caddyPendingNote(all) {
+  if (!all || !all.length) return '';
+  const groups = new Map();
+  const activeId = (S.state && S.state.activeConnectionId) || '';
+  for (const p of all) {
+    if (!p || !p.caddyPending) continue;
+    const cid = p.connectionId || activeId;
+    if (!cid) continue;
+    if (!groups.has(cid)) {
+      groups.set(cid, {
+        id: cid,
+        name: p.connectionName || p.connectionAddr || cid,
+        domains: [],
+      });
+    }
+    const g = groups.get(cid);
+    const missing = Array.isArray(p.caddyMissingDomains) && p.caddyMissingDomains.length
+      ? p.caddyMissingDomains
+      : (Array.isArray(p.customDomains) ? p.customDomains : []);
+    for (const d of missing) {
+      if (d && !g.domains.includes(d)) g.domains.push(d);
+    }
+  }
+  if (!groups.size) return '';
+  const items = [...groups.values()];
+  const summary = items.map((g) => `「${esc(g.name)}」：<code>${esc(g.domains.join('、') || '新域名')}</code>`).join('；');
+  const btns = items.map((g) => {
+    const busy = S.caddySyncingConn === g.id;
+    return `<button class="btn small primary" type="button" data-act="proxy.caddy-sync" data-conn="${esc(g.id)}" ${busy ? 'disabled' : ''}>${busy ? '<span class="spinner-sm"></span>' : icon('reload')}<span>${busy ? `正在同步 ${esc(g.name)}…` : (items.length > 1 ? `立即同步 ${esc(g.name)} 到 Caddy` : '立即同步到 Caddy')}</span></button>`;
+  }).join('');
+  return `<div class="note warn" style="margin-bottom:14px">${icon('alert')}<div>
+    <strong>有域名尚未同步到服务器 Caddy（HTTPS 握手会失败）</strong><br>
+    ${summary}。本地隧道已保存，但服务器 Caddy 还没有为这些域名配置 443 与自动证书，点击下方按钮立即同步（约 5~10 秒生效）。
     <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">${btns}</div>
   </div></div>`;
 }
@@ -1173,6 +1212,7 @@ function renderProxies(force = false) {
       ${state.configError ? `<div class="note error" style="margin-bottom:14px">${icon('alert')}<div>${esc(state.configError)}</div></div>` : ''}
       ${state.configVerifyError ? `<div class="note error" style="margin-bottom:14px">${icon('alert')}<div>${esc(state.configVerifyError)}<br><span style="opacity:.75">隧道仍在用上一次的配置运行；把 frpc.toml 改对后会自动重新载入。</span></div></div>` : ''}
       ${tunnelIdleNote(all)}
+      ${caddyPendingNote(all)}
 
       <section class="card table-card">
         <div class="toolbar">
@@ -1257,15 +1297,21 @@ function proxyRowHtml(p) {
   const failed = p.health && !p.health.ok;
   /* 路径 404：隧道与端口都通，只是路径不对 —— 用橙色，别和「断链」混成一片红。 */
   const pathMissing = !!(failed && p.health.pathMissing);
+  /* 托管 Caddy 模式下域名尚未同步到服务器 Caddyfile —— 用橙色明确标出「待同步到 Caddy」，不再误导成断链。 */
+  const caddyPending = !!p.caddyPending || !!(failed && p.health.caddyPending);
   /* 被 frpc.toml 里的 start = [...] 排除：既不是网络也不是本地服务的问题，
    * 是这份配置压根没让它启动，同样用橙色。这个事实来自配置（p.startExcluded），
    * 不依赖健康检查有没有跑过 —— 隧道停着的时候也要说清楚。 */
   const startSkipped = !!p.startExcluded;
-  const softFail = pathMissing || startSkipped;
-  const tip = healthTip(p.health);
+  const softFail = pathMissing || startSkipped || caddyPending;
+  const tip = caddyPending
+    ? '该域名尚未写入服务器 Caddy 配置，HTTPS 握手会失败。点击「同步到 Caddy」即可自动配置 443 并签发证书。'
+    : healthTip(p.health);
   const status = startSkipped
     /* frpc 根本不会启动它：不给「未同步」这种含糊状态，直接说是配置里的 start 名单排除了 */
     ? `<span class="badge amber" title="${esc(tip)}"><span class="bdot"></span>不在 start 列表</span>`
+    : caddyPending && p.status === 'running'
+      ? `<span class="badge amber" title="${esc(tip)}"><span class="bdot"></span>待同步到 Caddy</span>`
     : p.status === 'running'
     ? (failed
       ? `<span class="badge ${softFail ? 'amber' : 'red'}" title="${esc(tip)}"><span class="bdot"></span>${esc(p.health.reason || '链路异常')}</span>`
@@ -1279,7 +1325,9 @@ function proxyRowHtml(p) {
         : p.connectionLive === false
           ? `<span class="badge muted" title="这条连接的隧道没有在运行，代理还没有注册到服务器"><span class="bdot"></span>隧道未运行</span>`
           : '<span class="badge muted"><span class="bdot"></span>未同步</span>';
-  const health = p.health
+  const health = caddyPending
+    ? `<span class="health-hint" title="${esc(tip)}">${icon('alert')}尚未同步到 Caddy（点击右侧同步按钮）</span>`
+    : p.health
     ? (p.health.ok
       ? `<span class="health-hint" title="${esc(tip)}">${icon('check')}三层连通 · ${esc(p.health.ms)}ms</span>`
       : `<span class="health-hint ${softFail ? '' : 'bad'}" title="${esc(tip)}">${icon('alert')}${esc(p.health.reason || p.health.error || '链路异常')}</span>`)
@@ -1326,6 +1374,9 @@ function proxyRowHtml(p) {
       <td>${status}</td>
       <td>
         <div class="trow-actions">
+          ${caddyPending
+            ? `<button class="icon-btn" type="button" data-act="proxy.caddy-sync" data-conn="${esc(p.connectionId || (S.state && S.state.activeConnectionId) || '')}" title="立即同步到 Caddy" ${S.caddySyncingConn && S.caddySyncingConn === (p.connectionId || (S.state && S.state.activeConnectionId) || '') ? 'disabled' : ''}>${icon('reload')}</button>`
+            : ''}
           <button class="icon-btn" type="button" data-act="proxy.test-local" data-name="${esc(p.name)}" data-port="${esc(p.localPort)}" title="测试本机端口">${icon('activity')}</button>
           ${link ? `<button class="icon-btn" type="button" data-act="copy" data-text="${esc(link)}" title="复制公网地址">${icon('copy')}</button>` : ''}
           ${openableLink(link) && ['http', 'https', 'tcp', 'tcpmux'].includes(p.type)
@@ -6503,6 +6554,45 @@ async function handleAction(act, dataset, btn) {
       case 'proxy.delete':
         confirmDeleteProxy(dataset.name, dataset.conn || '');
         break;
+      case 'proxy.caddy-sync': {
+        const connId = dataset.conn || (S.state && S.state.activeConnectionId) || '';
+        if (!connId || S.caddySyncingConn) break;
+        S.caddySyncingConn = connId;
+        S.lastKeys.proxies = '';
+        renderProxies(true);
+        try {
+          const res = await FRP.serverCaddySync({ connectionId: connId });
+          if (!res || !res.ok) {
+            if (res && res.needsPassword) {
+              toast('warn', '需要 SSH 密码才能同步 Caddy', '该服务器尚未保存 SSH 密码，请在「服务器」页连接一次并勾选记住密码。');
+              setView('server');
+            } else {
+              toastResult(res);
+            }
+            break;
+          }
+          if (res.data && res.data.state) S.state = res.data.state;
+          const doms = (res.data && res.data.domains) || [];
+          const warns = (res.data && res.data.dnsWarnings) || [];
+          if (S.server && S.server.nginx && res.data && res.data.host && String(S.server.host || '').toLowerCase() === String(res.data.host).toLowerCase()) {
+            S.server.nginx = { ...S.server.nginx, caddyDomains: doms, frpsHttpPort: res.data.frpsHttpPort || S.server.nginx.frpsHttpPort };
+          }
+          if (S.certs && S.certs.server) S.certs.server.loaded = false;
+          toast(
+            warns.length ? 'warn' : 'success',
+            '已同步代理域名到 Caddy',
+            warns.length
+              ? `已同步 ${doms.length} 个域名，注意 DNS 解析：${warns[0]}`
+              : (doms.length ? `已生效：${doms.join('、')} · Caddy 正在自动申请证书（约 5~10 秒后自动变绿）` : '当前服务器暂无非通配符域名代理'),
+          );
+        } finally {
+          S.caddySyncingConn = '';
+          S.lastKeys.proxies = '';
+          S.lastKeys.overview = '';
+          renderCurrent({ force: true });
+        }
+        break;
+      }
       case 'proxy.filter.conn':
         S.proxyConnFilter = dataset.conn || '';
         S.lastKeys.proxies = '';
@@ -8728,7 +8818,7 @@ async function submitProxyForm(form, mode) {
   const migratedFrom = (res.data && res.data.migratedFrom) || '';
   const targetName = (res.data && res.data.connectionName) || '';
   const caddySync = (res.data && res.data.caddySync) || null;
-  if (caddySync && caddySync.synced) {
+  if (caddySync && (caddySync.status === 'synced' || caddySync.synced)) {
     const doms = caddySync.domains || [];
     if (S.server && S.server.nginx) {
       S.server.nginx = { ...S.server.nginx, caddyDomains: doms, frpsHttpPort: caddySync.frpsHttpPort || S.server.nginx.frpsHttpPort };
@@ -8740,6 +8830,21 @@ async function submitProxyForm(form, mode) {
       `${name} · Caddy 正在后台为 ${doms.join('、') || domains} 自动申请 HTTPS 证书（约 5~10 秒生效）`,
     );
     if (doms.length) setTimeout(() => { loadServerCerts({ force: true }).catch(() => {}); }, 8000);
+  } else if (caddySync && caddySync.status === 'skipped') {
+    const reasonText = caddySync.reason === 'ssh_other_host'
+      ? '当前 SSH 正连着另一台服务器'
+      : '当前尚未连接该服务器 SSH';
+    toast(
+      'warn',
+      '代理已保存，但尚未同步到 Caddy',
+      `${name} · ${reasonText}，请在代理列表点击「立即同步到 Caddy」完成 443 与证书配置`,
+    );
+  } else if (caddySync && caddySync.status === 'failed') {
+    toast(
+      'warn',
+      '代理已保存，但同步到 Caddy 失败',
+      `${name} · ${caddySync.error || '请点击「立即同步到 Caddy」重试'}`,
+    );
   } else {
     toast(
       'success',

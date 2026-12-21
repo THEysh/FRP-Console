@@ -71,6 +71,13 @@ function normalizeServerProfile(input = {}) {
   const host = String(input.host || '').trim();
   const port = Number(input.port) || 22;
   const clampPort = (n) => { const v = Number(n) || 0; return Number.isInteger(v) && v > 0 && v < 65536 ? v : 0; };
+  const rawGw = String(input.gatewayMode || '').trim();
+  const gatewayMode = ['managed-caddy', 'host-nginx', 'external-gateway'].includes(rawGw) ? rawGw : '';
+  const caddySyncedDomains = Array.from(new Set(
+    (Array.isArray(input.caddySyncedDomains) ? input.caddySyncedDomains : [])
+      .map((d) => String(d || '').trim().toLowerCase())
+      .filter(Boolean),
+  ));
   return {
     id: String(input.id || '').trim() || newServerId(),
     name: String(input.name || '').trim() || host || '新服务器',
@@ -89,6 +96,9 @@ function normalizeServerProfile(input = {}) {
     // 外部网关共存模式（1Panel OpenResty / Caddy / Traefik / NPM 等占着 80/443 时，
     // 由外部网关提供 443 入口反代到 frps 的 vhostHTTPPort，不安装宿主机 nginx）。
     externalGateway: !!input.externalGateway,
+    // 持久化网关类型与 Caddy 已同步域名列表：重启或未连 SSH 时也能准确判断哪些域名待同步。
+    gatewayMode,
+    caddySyncedDomains,
     // frps 的 vhost 端口同样是「这台服务器」的事实，跟着档案走（0 = 还没读到过）。
     // 以前只存全局 settings.vhostHttpPort：连了 A（8080）再切回 B（28080），
     // B 的 http 代理会按 A 的端口显示和探测，甚至探测到本机同端口的无关服务（假绿）。
@@ -155,8 +165,12 @@ function mergeDuplicateServers(list) {
     for (const other of sorted.slice(1)) {
       /* 合并规则：保留项为空时才用别人的值；时间字段取极值。
        * 服务器事实（nginx 反代、vhost 端口）跟着保留项走——它代表最近一次连上时的结论。 */
-      for (const field of ['clientToken', 'configPath', 'dashboardUrl', 'serviceName', 'frpcPath']) {
+      for (const field of ['clientToken', 'configPath', 'dashboardUrl', 'serviceName', 'frpcPath', 'gatewayMode']) {
         if (!keep[field] && other[field]) keep[field] = other[field];
+      }
+      if ((!Array.isArray(keep.caddySyncedDomains) || !keep.caddySyncedDomains.length)
+        && Array.isArray(other.caddySyncedDomains) && other.caddySyncedDomains.length) {
+        keep.caddySyncedDomains = [...other.caddySyncedDomains];
       }
       if (!keep.clientPort && other.clientPort) keep.clientPort = other.clientPort;
       const created = [ts(keep.createdAt), ts(other.createdAt)].filter(Boolean);
