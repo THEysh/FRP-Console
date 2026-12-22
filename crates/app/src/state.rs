@@ -231,6 +231,9 @@ impl AppData {
                 .cloned()
                 .unwrap_or_default();
             let _ = save_connection_config(&conn_snap, &list);
+            if self.frpc.is_running(conn_id) {
+                let _ = self.frpc.reload(&self.settings.frpc_path, &conn_snap);
+            }
         }
         let _ = save_settings(&self.settings);
         self.server_errors.remove(conn_id);

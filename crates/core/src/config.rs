@@ -52,6 +52,8 @@ pub struct FrpcConfig {
     pub admin_port: u16,
     pub admin_user: String,
     pub admin_password: String,
+    /// 网关在 443 终止 TLS 并反代到 frps HTTP vhost 时，底层 https 代理自动按 http 写入 frpc.toml
+    pub tls_terminated_by_gateway: bool,
     pub proxies: Vec<ProxyConfig>,
 }
 
@@ -64,6 +66,10 @@ impl FrpcConfig {
             admin_port: conn.admin_port,
             admin_user: conn.admin_user.clone(),
             admin_password: conn.admin_password.clone(),
+            tls_terminated_by_gateway: matches!(
+                conn.gateway_mode,
+                GatewayMode::ManagedCaddy | GatewayMode::ExternalGateway
+            ),
             proxies,
         }
     }
@@ -92,16 +98,26 @@ impl FrpcConfig {
         out.push_str(&format!("webServer.password = {:?}\n", self.admin_password));
 
         for p in &self.proxies {
+            let effective_type = if self.tls_terminated_by_gateway
+                && p.proxy_type == ProxyType::Https
+            {
+                "http"
+            } else {
+                p.proxy_type.as_toml_str()
+            };
             out.push_str("\n[[proxies]]\n");
             out.push_str(&format!("name = {:?}\n", p.name));
-            out.push_str(&format!("type = {:?}\n", p.proxy_type.as_toml_str()));
+            out.push_str(&format!("type = {:?}\n", effective_type));
             out.push_str(&format!("localIP = {:?}\n", p.local_ip));
             out.push_str(&format!("localPort = {}\n", p.local_port));
             if let Some(rp) = p.remote_port
-                && matches!(p.proxy_type, ProxyType::Tcp | ProxyType::Udp) {
-                    out.push_str(&format!("remotePort = {}\n", rp));
-                }
-            if !p.custom_domains.is_empty() && matches!(p.proxy_type, ProxyType::Http | ProxyType::Https) {
+                && matches!(p.proxy_type, ProxyType::Tcp | ProxyType::Udp)
+            {
+                out.push_str(&format!("remotePort = {}\n", rp));
+            }
+            if !p.custom_domains.is_empty()
+                && matches!(p.proxy_type, ProxyType::Http | ProxyType::Https)
+            {
                 let doms: Vec<String> = p
                     .custom_domains
                     .iter()
@@ -212,6 +228,7 @@ impl FrpcConfig {
             admin_port,
             admin_user,
             admin_password,
+            tls_terminated_by_gateway: false,
             proxies,
         })
     }
@@ -342,5 +359,19 @@ mod tests {
         assert_eq!(parsed.proxies, proxies);
         assert_eq!(public_address_for(&conn, &proxies[0]), "https://finder.theysh.cn");
         assert_eq!(public_address_for(&conn, &proxies[1]), "8.137.92.155:13389");
+
+        // ManagedCaddy 模式下 HTTPS 代理底层必须自动按 http 写入 frpc.toml
+        let https_proxy = ProxyConfig {
+            name: "web".into(),
+            proxy_type: ProxyType::Https,
+            local_ip: "127.0.0.1".into(),
+            local_port: 8080,
+            remote_port: None,
+            custom_domains: vec!["web.theysh.cn".into()],
+            use_compression: true,
+        };
+        let rendered = FrpcConfig::from_connection(&conn, vec![https_proxy]).render_toml();
+        assert!(rendered.contains("type = \"http\""));
+        assert!(!rendered.contains("type = \"https\""));
     }
 }

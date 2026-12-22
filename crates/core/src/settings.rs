@@ -279,6 +279,19 @@ pub fn read_ssh_secret(conn_id: &str) -> Option<String> {
     String::from_utf8(plain).ok()
 }
 
+/// 在系统文件资源管理器中打开目录
+pub fn open_dir_in_explorer(dir: &Path) -> Result<()> {
+    let _ = fs::create_dir_all(dir);
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(dir)
+            .spawn()
+            .context("打开目录失败")?;
+    }
+    Ok(())
+}
+
 /// 在系统默认浏览器中打开 URL
 pub fn open_url_in_browser(url: &str) -> Result<()> {
     let trimmed = url.trim();

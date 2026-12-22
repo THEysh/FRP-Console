@@ -1,6 +1,6 @@
 use gpui_kit::{Hsla, hsla, rgb};
 
-/// Argus 风格深炭黑 / 极简浅色设计令牌
+/// Argus 风格 4 级中性炭黑 / 极简浅色设计令牌（拉升表面层次与正文对比度）
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub canvas: Hsla,
@@ -9,6 +9,7 @@ pub struct Palette {
     pub elevated: Hsla,
     pub hover: Hsla,
     pub border: Hsla,
+    pub border_strong: Hsla,
     pub border_subtle: Hsla,
     pub text: Hsla,
     pub text_secondary: Hsla,
@@ -23,41 +24,43 @@ pub struct Palette {
 impl Palette {
     pub fn dark() -> Self {
         Self {
-            canvas: rgb(0x0f1013).into(),
-            surface: rgb(0x15171c).into(),
-            surface_alt: rgb(0x181a20).into(),
-            elevated: rgb(0x1e2129).into(),
-            hover: rgb(0x232731).into(),
-            border: rgb(0x262a34).into(),
-            border_subtle: rgb(0x1d2028).into(),
-            text: rgb(0xeceef3).into(),
-            text_secondary: rgb(0xb0b6c6).into(),
-            text_muted: rgb(0x757c8e).into(),
-            cyan: hsla(199.0 / 360.0, 0.90, 0.60, 1.0),
+            canvas: rgb(0x131417).into(),
+            surface: rgb(0x1b1c20).into(),
+            surface_alt: rgb(0x22242a).into(),
+            elevated: rgb(0x282b33).into(),
+            hover: rgb(0x2e323c).into(),
+            border: rgb(0x2f333e).into(),
+            border_strong: rgb(0x414654).into(),
+            border_subtle: rgb(0x23252d).into(),
+            text: rgb(0xf2f4f8).into(),
+            text_secondary: rgb(0xa8aebc).into(),
+            text_muted: rgb(0x747b8c).into(),
+            cyan: hsla(199.0 / 360.0, 0.90, 0.62, 1.0),
             violet: hsla(258.0 / 360.0, 0.85, 0.72, 1.0),
-            amber: hsla(38.0 / 360.0, 0.92, 0.56, 1.0),
-            emerald: hsla(152.0 / 360.0, 0.72, 0.52, 1.0),
-            rose: hsla(350.0 / 360.0, 0.85, 0.64, 1.0),
+            amber: hsla(38.0 / 360.0, 0.92, 0.58, 1.0),
+            emerald: hsla(152.0 / 360.0, 0.72, 0.54, 1.0),
+            rose: hsla(350.0 / 360.0, 0.85, 0.66, 1.0),
         }
     }
 
     pub fn light() -> Self {
         Self {
-            canvas: rgb(0xf4f5f8).into(),
+            canvas: rgb(0xf3f4f7).into(),
             surface: rgb(0xffffff).into(),
-            surface_alt: rgb(0xf8f9fb).into(),
-            elevated: rgb(0xf0f2f6).into(),
-            hover: rgb(0xe8ebf2).into(),
-            border: rgb(0xdde1ea).into(),
-            border_subtle: rgb(0xeaecef).into(),
-            text: rgb(0x17191f).into(),
+            surface_alt: rgb(0xf7f8fb).into(),
+            elevated: rgb(0xedeff5).into(),
+            hover: rgb(0xe4e8f0).into(),
+            border: rgb(0xd8dde8).into(),
+            border_strong: rgb(0xbcc4d6).into(),
+            border_subtle: rgb(0xe8ebf2).into(),
+            text: rgb(0x16181e).into(),
             text_secondary: rgb(0x4a5060).into(),
-            text_muted: rgb(0x7b8294).into(),
-            cyan: hsla(201.0 / 360.0, 0.88, 0.44, 1.0),
+            text_muted: rgb(0x7a8194).into(),
+            cyan: hsla(201.0 / 360.0, 0.88, 0.42, 1.0),
             violet: hsla(258.0 / 360.0, 0.72, 0.54, 1.0),
-            amber: hsla(34.0 / 360.0, 0.90, 0.45, 1.0),
-            emerald: hsla(152.0 / 360.0, 0.70, 0.36, 1.0),
-            rose: hsla(350.0 / 360.0, 0.78, 0.50, 1.0),
+            amber: hsla(34.0 / 360.0, 0.90, 0.44, 1.0),
+            emerald: hsla(152.0 / 360.0, 0.70, 0.35, 1.0),
+            rose: hsla(350.0 / 360.0, 0.78, 0.48, 1.0),
         }
     }
 
