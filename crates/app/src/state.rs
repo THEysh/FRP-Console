@@ -61,6 +61,8 @@ pub struct AppData {
 
 impl AppData {
     pub fn load() -> Self {
+        // 启动时先清扫上次异常退出可能残留的 v2 孤儿 frpc.exe
+        FrpcManager::cleanup_stale_v2_processes();
         let settings = load_settings();
         let mut proxies_by_conn = HashMap::new();
         for conn in &settings.connections {
