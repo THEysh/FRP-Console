@@ -208,7 +208,10 @@ impl FrpConsoleApp {
                     .unwrap_or(5);
                 cx.background_executor().timer(Duration::from_secs(secs)).await;
                 let snapshot = this
-                    .update(cx, |this, _| {
+                    .update(cx, |this, cx| {
+                        if this.data.check_tunnels_and_reconnect() {
+                            cx.notify();
+                        }
                         if this.data.proxies.is_empty() {
                             return None;
                         }
@@ -236,6 +239,18 @@ impl FrpConsoleApp {
         .detach();
 
         app
+    }
+
+    /// 供系统托盘菜单调用：启动全部隧道
+    pub fn start_all_tunnels(&mut self, cx: &mut Context<Self>) {
+        self.data.start_all_tunnels();
+        cx.notify();
+    }
+
+    /// 供系统托盘菜单调用：停止全部隧道
+    pub fn stop_all_tunnels(&mut self, cx: &mut Context<Self>) {
+        self.data.stop_all_tunnels();
+        cx.notify();
     }
 
     fn palette(&self) -> Palette {

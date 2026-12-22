@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use frp_core::{
     AppSettings, CaddySyncState, FrpcManager, GatewayMode, HealthStatus, ListeningPort,
@@ -57,6 +57,10 @@ pub struct AppData {
     pub update_checked_msg: String,
     pub server_reports: HashMap<String, RemoteGatewayReport>,
     pub server_errors: HashMap<String, String>,
+    /// 用户期望保持运行的隧道节点 ID（用于断线自动重连；手动停止会移除）
+    pub desired_running: HashSet<String>,
+    /// 连续自动重连失败次数（超过 3 次自动停止重试，避免死循环）
+    pub reconnect_failures: HashMap<String, u32>,
 }
 
 impl AppData {
@@ -88,6 +92,8 @@ impl AppData {
             update_checked_msg: String::new(),
             server_reports: HashMap::new(),
             server_errors: HashMap::new(),
+            desired_running: HashSet::new(),
+            reconnect_failures: HashMap::new(),
         };
         if this.settings.frpc_path.is_empty() {
             this.push_log("[提示] 未自动发现 frpc.exe，请在设置中配置或放入 resources/frpc/frpc.exe");
@@ -95,10 +101,169 @@ impl AppData {
             let p = this.settings.frpc_path.clone();
             this.push_log(format!("[就绪] frpc 路径: {}", p));
         }
+        if this.settings.auto_reconnect && !this.settings.frpc_path.is_empty() {
+            this.auto_start_enabled_tunnels();
+        }
         this.rebuild_proxy_items();
         this.refresh_listeners();
         this.refresh_frpc_logs();
         this
+    }
+
+    /// 应用启动时自动拉起已启用且配置了代理的节点隧道
+    pub fn auto_start_enabled_tunnels(&mut self) {
+        let candidates: Vec<ServerConnection> = self
+            .settings
+            .connections
+            .iter()
+            .filter(|c| {
+                c.enabled
+                    && !c.host.trim().is_empty()
+                    && self
+                        .proxies_by_conn
+                        .get(&c.id)
+                        .is_some_and(|list| !list.is_empty())
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let mut started = 0usize;
+        for conn in candidates {
+            let list = self
+                .proxies_by_conn
+                .get(&conn.id)
+                .cloned()
+                .unwrap_or_default();
+            let _ = save_connection_config(&conn, &list);
+            match self.frpc.start(&self.settings.frpc_path, &conn) {
+                Ok(()) => {
+                    self.desired_running.insert(conn.id.clone());
+                    self.reconnect_failures.remove(&conn.id);
+                    started += 1;
+                    self.push_log(format!("[自动启动] 已拉起「{}」隧道", conn.name));
+                }
+                Err(e) => {
+                    self.push_log(format!("[自动启动失败] 「{}」: {}", conn.name, e));
+                }
+            }
+        }
+        if started > 0 {
+            self.set_banner(true, format!("已自动启动 {} 条隧道", started));
+        }
+    }
+
+    /// 供后台轮询调用：检测意外退出的 frpc 进程，上报错误并在开启自动重连时拉起（最多连续重试 3 次）
+    pub fn check_tunnels_and_reconnect(&mut self) -> bool {
+        let exited = self.frpc.poll_exited(&self.settings.connections);
+        if exited.is_empty() {
+            return false;
+        }
+        for (conn_id, reason) in exited {
+            let Some(conn) = self
+                .settings
+                .connections
+                .iter()
+                .find(|c| c.id == conn_id)
+                .cloned()
+            else {
+                continue;
+            };
+            self.push_log(format!("[隧道异常退出] 「{}」: {}", conn.name, reason));
+            if !self.desired_running.contains(&conn_id) {
+                continue;
+            }
+            if !self.settings.auto_reconnect {
+                self.desired_running.remove(&conn_id);
+                self.set_banner(false, format!("「{}」隧道意外退出：{}", conn.name, reason));
+                continue;
+            }
+            let attempts = self.reconnect_failures.entry(conn_id.clone()).or_insert(0);
+            if *attempts >= 3 {
+                self.desired_running.remove(&conn_id);
+                self.set_banner(
+                    false,
+                    format!(
+                        "「{}」连续重连 3 次失败已暂停，最后原因：{}",
+                        conn.name, reason
+                    ),
+                );
+                continue;
+            }
+            *attempts += 1;
+            let try_no = *attempts;
+            let list = self
+                .proxies_by_conn
+                .get(&conn_id)
+                .cloned()
+                .unwrap_or_default();
+            let _ = save_connection_config(&conn, &list);
+            match self.frpc.start(&self.settings.frpc_path, &conn) {
+                Ok(()) => {
+                    self.reconnect_failures.remove(&conn_id);
+                    self.set_banner(
+                        true,
+                        format!("「{}」隧道异常中断，已自动重连（第 {} 次）", conn.name, try_no),
+                    );
+                }
+                Err(e) => {
+                    self.set_banner(
+                        false,
+                        format!("「{}」自动重连失败（第 {}/3 次）：{}", conn.name, try_no, e),
+                    );
+                }
+            }
+        }
+        self.rebuild_proxy_items();
+        self.refresh_frpc_logs();
+        true
+    }
+
+    pub fn start_all_tunnels(&mut self) {
+        let conns = self.settings.connections.clone();
+        let mut started = 0usize;
+        let mut failed = 0usize;
+        for conn in conns {
+            if self.frpc.is_running(&conn.id) {
+                continue;
+            }
+            let list = self
+                .proxies_by_conn
+                .get(&conn.id)
+                .cloned()
+                .unwrap_or_default();
+            let _ = save_connection_config(&conn, &list);
+            match self.frpc.start(&self.settings.frpc_path, &conn) {
+                Ok(()) => {
+                    self.desired_running.insert(conn.id.clone());
+                    self.reconnect_failures.remove(&conn.id);
+                    started += 1;
+                }
+                Err(e) => {
+                    failed += 1;
+                    self.push_log(format!("[启动失败] 「{}」: {}", conn.name, e));
+                }
+            }
+        }
+        self.rebuild_proxy_items();
+        self.refresh_frpc_logs();
+        if failed > 0 {
+            self.set_banner(
+                false,
+                format!("已启动 {} 条隧道，{} 条失败（详情见日志）", started, failed),
+            );
+        } else if started > 0 {
+            self.set_banner(true, format!("已启动全部 {} 条隧道", started));
+        }
+    }
+
+    pub fn stop_all_tunnels(&mut self) {
+        self.desired_running.clear();
+        self.reconnect_failures.clear();
+        self.frpc.stop_all();
+        self.rebuild_proxy_items();
+        self.set_banner(true, "已停止全部隧道");
     }
 
     pub fn push_log(&mut self, msg: impl Into<String>) {
@@ -374,14 +539,23 @@ impl AppData {
             return;
         };
         if self.frpc.is_running(conn_id) {
+            self.desired_running.remove(conn_id);
+            self.reconnect_failures.remove(conn_id);
             self.frpc.stop(conn_id);
             self.set_banner(true, format!("已停止「{}」隧道", conn.name));
         } else {
             let list = self.proxies_by_conn.get(conn_id).cloned().unwrap_or_default();
             let _ = save_connection_config(&conn, &list);
             match self.frpc.start(&self.settings.frpc_path, &conn) {
-                Ok(()) => self.set_banner(true, format!("已启动「{}」隧道", conn.name)),
-                Err(e) => self.set_banner(false, format!("启动「{}」失败: {}", conn.name, e)),
+                Ok(()) => {
+                    self.desired_running.insert(conn_id.to_string());
+                    self.reconnect_failures.remove(conn_id);
+                    self.set_banner(true, format!("已启动「{}」隧道", conn.name));
+                }
+                Err(e) => {
+                    self.desired_running.remove(conn_id);
+                    self.set_banner(false, format!("启动「{}」失败: {}", conn.name, e));
+                }
             }
         }
         self.rebuild_proxy_items();

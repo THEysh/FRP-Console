@@ -2,6 +2,8 @@
 
 !define APP_NAME "FRP 控制台"
 !define EXE_NAME "frp-console.exe"
+!define MUI_ICON "icon.ico"
+!define MUI_UNICON "icon.ico"
 !ifndef APP_VERSION
   !define APP_VERSION "2.0.0-alpha.1"
 !endif

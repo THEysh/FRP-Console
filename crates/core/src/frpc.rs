@@ -135,6 +135,34 @@ impl FrpcManager {
         false
     }
 
+    /// 检查所有托管中的 `frpc` 子进程，返回已意外退出的 `(conn_id, 退出原因)` 列表
+    pub fn poll_exited(&mut self, conns: &[ServerConnection]) -> Vec<(String, String)> {
+        let mut exited = Vec::new();
+        let ids: Vec<String> = self.children.keys().cloned().collect();
+        for id in ids {
+            let status_opt = self
+                .children
+                .get_mut(&id)
+                .and_then(|c| c.try_wait().ok().flatten());
+            if let Some(status) = status_opt {
+                self.children.remove(&id);
+                let work_dir = connection_dir(&id);
+                let admin_port = conns
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.admin_port)
+                    .unwrap_or(7400);
+                let hint = read_startup_error_hint(
+                    &work_dir.join("frpc.stderr.log"),
+                    &work_dir.join("frpc.log"),
+                    admin_port,
+                );
+                exited.push((id, format!("{} · {}", status, hint)));
+            }
+        }
+        exited
+    }
+
     pub fn start(&mut self, frpc_bin: &str, conn: &ServerConnection) -> Result<()> {
         if self.is_running(&conn.id) {
             return Ok(());
