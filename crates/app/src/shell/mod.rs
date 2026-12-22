@@ -665,23 +665,25 @@ fn short_status_badge(msg: &str) -> String {
     if msg.starts_with("隧道异常") {
         "隧道异常".into()
     } else if msg.starts_with("本地端口") {
-        "本地不可达".into()
+        "本地不通".into()
     } else if msg.contains("DNS 指向错误") {
-        "DNS 指向错误".into()
+        "DNS 错误".into()
     } else if msg.contains("DNS 未解析") || msg.contains("域名未解析") {
-        "DNS 未解析".into()
+        "无 A 记录".into()
     } else if msg.contains("公网端口") {
-        "公网端口不通".into()
+        "端口不通".into()
     } else if msg.contains("Caddy 证书") {
         "证书未就绪".into()
     } else if msg.contains("尚未同步") {
-        "待同步 Caddy".into()
+        "待同步".into()
     } else if msg.contains("404") {
-        "路径 404".into()
+        "404".into()
     } else if msg.contains("超时") {
         "探测超时".into()
-    } else if msg.chars().count() > 10 {
-        format!("{}…", msg.chars().take(9).collect::<String>())
+    } else if msg.contains("TLS") || msg.contains("连接失败") {
+        "公网异常".into()
+    } else if msg.chars().count() > 6 {
+        format!("{}…", msg.chars().take(5).collect::<String>())
     } else {
         msg.to_string()
     }

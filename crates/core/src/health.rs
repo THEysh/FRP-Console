@@ -169,9 +169,15 @@ pub fn check_proxy_health(
                 return HealthStatus::Warning("未配置公网域名".into());
             }
             let t1 = Instant::now();
-            let resp = ureq::get(&item.public_address)
-                .timeout(Duration::from_millis(3500))
-                .call();
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(3))
+                .timeout(Duration::from_secs(6))
+                .build();
+            // 优先用 HEAD 轻探测（零响应体下载，视频串流高负载下也能稳定毫秒返回），仅 405 时降级 GET
+            let resp = match agent.head(&item.public_address).call() {
+                Err(ureq::Error::Status(405, _)) => agent.get(&item.public_address).call(),
+                other => other,
+            };
             let ms = local_ms + t1.elapsed().as_millis() as u32;
             match resp {
                 Ok(_) => HealthStatus::Healthy { latency_ms: ms },

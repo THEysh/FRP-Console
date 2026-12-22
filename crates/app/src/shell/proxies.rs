@@ -589,8 +589,8 @@ impl FrpConsoleApp {
                     .child(div().w(px(76.0)).child("节点"))
                     .child(div().w(px(108.0)).child("本地端口"))
                     .child(div().flex_1().min_w_0().child("公网地址"))
-                    .child(div().w(px(40.0)).text_right().child("连接"))
-                    .child(div().w(px(88.0)).pr_2().text_right().child("状态"))
+                    .child(div().w(px(44.0)).pr_2().text_right().child("连接"))
+                    .child(div().w(px(92.0)).pr_2().text_right().child("状态"))
                     .child(div().w(px(108.0)).text_right().child("快捷操作")),
             )
             .child(
@@ -709,7 +709,8 @@ impl FrpConsoleApp {
                                     .copied()
                                     .unwrap_or(0);
                                 div()
-                                    .w(px(40.0))
+                                    .w(px(44.0))
+                                    .pr_2()
                                     .flex_shrink_0()
                                     .text_right()
                                     .font_weight(if conns > 0 {
@@ -730,8 +731,9 @@ impl FrpConsoleApp {
                                     .is_some_and(|c| c.tunnel_running);
                                 let cid_start = item.connection_id.clone();
                                 div()
-                                    .w(px(88.0))
+                                    .w(px(92.0))
                                     .pr_2()
+                                    .overflow_hidden()
                                     .flex_shrink_0()
                                     .flex()
                                     .justify_end()
@@ -846,6 +848,7 @@ impl FrpConsoleApp {
         let detail_row = |dot: Hsla, label: &'static str, value: String, sub: String| {
             div()
                 .w_full()
+                .flex_shrink_0()
                 .p_2p5()
                 .rounded_md()
                 .bg(p.surface_alt)

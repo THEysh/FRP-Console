@@ -351,7 +351,9 @@ fn read_child_io_bytes(child: &Child) -> Option<(u64, u64)> {
     unsafe {
         let mut counters: IO_COUNTERS = std::mem::zeroed();
         if GetProcessIoCounters(child.as_raw_handle() as _, &mut counters) != 0 {
-            return Some((counters.ReadTransferCount, counters.WriteTransferCount));
+            // Windows 内核将 Go/Winsock (WSASend/WSARecv) 网络套接字流量计入 OtherTransferCount，
+            // 而 ReadTransferCount/WriteTransferCount 仅计入本地文件/日志 I/O。
+            return Some((counters.OtherTransferCount, 0));
         }
     }
     None
