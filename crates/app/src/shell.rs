@@ -6,7 +6,7 @@ use frp_core::{
     CaddySyncState, GatewayMode, HealthStatus, ProxyConfig, ProxyItem, ProxyType, ServerConnection,
     discovery::scan_listening_ports,
     frpc::fetch_runtime_status,
-    health::check_proxy_health,
+    health::{DnsCheckResult, check_domain_dns, check_proxy_health},
     settings::{
         data_dir, discover_frpc_binary, is_launch_at_login_enabled, open_dir_in_explorer,
         open_url_in_browser, read_ssh_secret, save_settings, set_launch_at_login,
@@ -104,6 +104,9 @@ pub struct FrpConsoleApp {
     p_local_ip: Entity<InputState>,
     p_local_port: Entity<InputState>,
     p_target: Entity<InputState>,
+    proxy_auto_sync_caddy: bool,
+    proxy_dns_checking: bool,
+    proxy_dns_result: Option<(String, DnsCheckResult)>,
 
     editing_server_id: Option<String>,
     s_name: Entity<InputState>,
@@ -156,6 +159,13 @@ impl FrpConsoleApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("留空自动从服务器读取 / 部署时生成"));
 
         let sub = cx.observe(&search_input, |_, _, cx| cx.notify());
+        let sub_pn = cx.observe(&p_name, |_, _, cx| cx.notify());
+        let sub_pip = cx.observe(&p_local_ip, |_, _, cx| cx.notify());
+        let sub_pp = cx.observe(&p_local_port, |_, _, cx| cx.notify());
+        let sub_pt = cx.observe(&p_target, |this, _, cx| {
+            this.proxy_dns_result = None;
+            cx.notify();
+        });
         let first_conn_id = data
             .settings
             .connections
@@ -187,6 +197,9 @@ impl FrpConsoleApp {
             p_local_ip,
             p_local_port,
             p_target,
+            proxy_auto_sync_caddy: true,
+            proxy_dns_checking: false,
+            proxy_dns_result: None,
             editing_server_id: None,
             s_name,
             s_host,
@@ -197,7 +210,7 @@ impl FrpConsoleApp {
             s_token,
             log_source: LogSource::App,
             remote_logs: vec![],
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, sub_pn, sub_pip, sub_pp, sub_pt],
         };
 
         // 后台静默定时三层探测（间隔跟随设置里的 poll_interval_secs）
@@ -258,9 +271,6 @@ impl FrpConsoleApp {
     }
 
     fn set_dark_mode(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dark_mode == dark {
-            return;
-        }
         self.dark_mode = dark;
         self.data.settings.dark_mode = dark;
         let _ = save_settings(&self.data.settings);
@@ -273,6 +283,7 @@ impl FrpConsoleApp {
             Some(window),
             cx,
         );
+        window.refresh();
         cx.notify();
     }
 
@@ -807,6 +818,9 @@ impl FrpConsoleApp {
         });
         self.p_target
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.proxy_auto_sync_caddy = true;
+        self.proxy_dns_checking = false;
+        self.proxy_dns_result = None;
         self.modal = ActiveModal::ProxyEditor;
         cx.notify();
     }
@@ -835,8 +849,51 @@ impl FrpConsoleApp {
         };
         self.p_target
             .update(cx, |s, cx| s.set_value(target_val, window, cx));
+        self.proxy_auto_sync_caddy = true;
+        self.proxy_dns_checking = false;
+        self.proxy_dns_result = None;
         self.modal = ActiveModal::ProxyEditor;
         cx.notify();
+    }
+
+    fn trigger_modal_dns_check(&mut self, domain: String, expected_host: String, cx: &mut Context<Self>) {
+        let trimmed = domain.trim().to_string();
+        if trimmed.is_empty() {
+            self.data.set_banner(false, "请先输入域名再检测 DNS");
+            cx.notify();
+            return;
+        }
+        self.proxy_dns_checking = true;
+        self.proxy_dns_result = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let dom_bg = trimmed.clone();
+            let host_bg = expected_host.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { check_domain_dns(&dom_bg, &host_bg) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.proxy_dns_checking = false;
+                this.proxy_dns_result = Some((trimmed, res));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 从已有域名代理中推断用户常用的根域名后缀（例如 `finder.theysh.cn` → `theysh.cn`）
+    fn infer_recent_root_domain(&self) -> Option<String> {
+        for p in &self.data.proxies {
+            for d in &p.custom_domains {
+                let parts: Vec<&str> = d.trim().split('.').collect();
+                if parts.len() >= 3 && !d.contains('*') {
+                    return Some(parts[1..].join("."));
+                }
+            }
+        }
+        None
     }
 
     fn submit_proxy_modal(&mut self, cx: &mut Context<Self>) {
@@ -868,14 +925,29 @@ impl FrpConsoleApp {
             local_ip,
             local_port,
             remote_port,
-            custom_domains,
+            custom_domains: custom_domains.clone(),
             use_compression: true,
         };
         let orig = self.editing_proxy_orig.clone();
         let cid = self.proxy_conn_id.clone();
+        let should_auto_sync = self.proxy_auto_sync_caddy
+            && matches!(self.proxy_type, ProxyType::Http | ProxyType::Https)
+            && custom_domains.iter().any(|d| !d.contains('*'))
+            && self
+                .data
+                .settings
+                .connections
+                .iter()
+                .find(|c| c.id == cid)
+                .is_some_and(|c| c.gateway_mode == GatewayMode::ManagedCaddy);
+
         self.data.save_proxy(&cid, cfg, orig.as_deref());
         self.modal = ActiveModal::None;
-        cx.notify();
+        if should_auto_sync {
+            self.sync_caddy_for_conn(&cid, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn open_server_modal(
@@ -1061,6 +1133,9 @@ impl FrpConsoleApp {
                     .child(div().w(px(360.0)).child(Input::new(&self.search_input).small()))
                     .child(
                         self.ghost_btn("tb-theme", if self.dark_mode { "浅色" } else { "深色" })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let next = !this.dark_mode;
                                 this.set_dark_mode(next, window, cx);
@@ -1460,10 +1535,11 @@ impl FrpConsoleApp {
                     .text_xs()
                     .text_color(p.text_muted)
                     .child(div().w(px(150.0)).child("名称"))
-                    .child(div().w(px(120.0)).child("节点"))
-                    .child(div().w(px(130.0)).child("本地端口"))
+                    .child(div().w(px(110.0)).child("节点"))
+                    .child(div().w(px(124.0)).child("本地端口"))
                     .child(div().flex_1().min_w_0().child("公网地址"))
-                    .child(div().w(px(128.0)).text_right().child("状态")),
+                    .child(div().w(px(108.0)).text_right().child("状态"))
+                    .child(div().w(px(116.0)).text_right().child("快捷操作")),
             )
             .child(
                 div()
@@ -1550,14 +1626,14 @@ impl FrpConsoleApp {
                             )
                             .child(
                                 div()
-                                    .w(px(120.0))
+                                    .w(px(110.0))
                                     .overflow_hidden()
                                     .text_color(p.text_secondary)
                                     .child(item.connection_name.clone()),
                             )
                             .child(
                                 div()
-                                    .w(px(130.0))
+                                    .w(px(124.0))
                                     .text_color(p.text_secondary)
                                     .child(format!("{}:{}", item.local_ip, item.local_port)),
                             )
@@ -1571,7 +1647,7 @@ impl FrpConsoleApp {
                             )
                             .child(
                                 div()
-                                    .w(px(128.0))
+                                    .w(px(108.0))
                                     .flex_shrink_0()
                                     .flex()
                                     .justify_end()
@@ -1586,6 +1662,66 @@ impl FrpConsoleApp {
                                             .child(status_text),
                                     ),
                             )
+                            .child({
+                                let copy_addr = item.public_address.clone();
+                                let open_url = if item.public_address.starts_with("http://")
+                                    || item.public_address.starts_with("https://")
+                                {
+                                    Some(item.public_address.clone())
+                                } else if item.proxy_type == ProxyType::Tcp {
+                                    item.remote_port
+                                        .map(|rp| format!("http://{}:{}", item.server_host, rp))
+                                } else {
+                                    None
+                                };
+                                let edit_item = item.clone();
+                                div()
+                                    .w(px(116.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_0p5()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .when_some(open_url, |row, url| {
+                                        row.child(self.ghost_btn(("row-open", orig_idx), "打开").on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Err(e) = open_url_in_browser(&url) {
+                                                    this.data.set_banner(
+                                                        false,
+                                                        format!("打开失败: {}", e),
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ))
+                                    })
+                                    .when(!copy_addr.is_empty(), |row| {
+                                        row.child(self.ghost_btn(("row-copy", orig_idx), "复制").on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_addr.clone(),
+                                                ));
+                                                this.data.set_banner(
+                                                    true,
+                                                    format!("已复制 {}", copy_addr),
+                                                );
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    })
+                                    .child(self.ghost_btn(("row-edit", orig_idx), "编辑").on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_edit_proxy_modal(
+                                                edit_item.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                            })
                     })),
             )
     }
@@ -1676,13 +1812,36 @@ impl FrpConsoleApp {
             .when_some(selected, |el, item| {
                 let item_edit = item.clone();
                 let cid_sync = item.connection_id.clone();
+                let cid_start = item.connection_id.clone();
                 let cid_del = item.connection_id.clone();
                 let pname_del = item.name.clone();
                 let pub_addr = item.public_address.clone();
-                let open_addr = item.public_address.clone();
-                let can_open =
-                    open_addr.starts_with("http://") || open_addr.starts_with("https://");
+                let open_addr = if item.public_address.starts_with("http://")
+                    || item.public_address.starts_with("https://")
+                {
+                    item.public_address.clone()
+                } else if item.proxy_type == ProxyType::Tcp {
+                    item.remote_port
+                        .map(|rp| format!("http://{}:{}", item.server_host, rp))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let can_open = !open_addr.is_empty();
+                let is_tcp_http_open = item.proxy_type == ProxyType::Tcp && can_open;
+                let tunnel_running = self
+                    .data
+                    .settings
+                    .connections
+                    .iter()
+                    .find(|c| c.id == item.connection_id)
+                    .is_some_and(|c| c.tunnel_running);
                 let is_pending = matches!(item.caddy_sync, CaddySyncState::Pending { .. });
+                let is_dns_issue = matches!(
+                    &item.health,
+                    HealthStatus::Unhealthy(m) if m.contains("DNS") || m.contains("域名未解析")
+                );
+                let server_host_copy = item.server_host.clone();
                 let (pub_dot, pub_val, pub_sub) = if is_pending {
                     (
                         p.amber,
@@ -1722,12 +1881,27 @@ impl FrpConsoleApp {
                             format!("代理 {} ({})", item.name, item.proxy_type.badge_text()),
                         ))
                         .child(detail_row(
-                            p.violet,
+                            if tunnel_running { p.emerald } else { p.amber },
                             "2. FRP 隧道节点",
-                            item.connection_name.clone(),
+                            format!(
+                                "{} · {}",
+                                item.connection_name,
+                                if tunnel_running { "运行中" } else { "未启动" }
+                            ),
                             format!("服务端 {}", item.server_host),
                         ))
-                        .child(detail_row(pub_dot, "3. 公网入口与 TLS", pub_val, pub_sub))
+                        .when(!tunnel_running, |box_el| {
+                            box_el.child(
+                                self.accent_btn("inspector-start-tunnel", "立即启动隧道")
+                                    .w_full()
+                                    .py_1p5()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.data.toggle_tunnel(&cid_start);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(detail_row(pub_dot, "3. DNS 与公网入口", pub_val, pub_sub))
                         .when(is_pending, |box_el| {
                             box_el.child(
                                 div().pt_1().child(
@@ -1740,6 +1914,35 @@ impl FrpConsoleApp {
                                 ),
                             )
                         })
+                        .when(is_dns_issue, |box_el| {
+                            box_el.child(
+                                div()
+                                    .flex()
+                                    .gap_1p5()
+                                    .child(
+                                        self.subtle_btn(
+                                            "insp-copy-ip",
+                                            format!("复制 A 记录 IP ({})", server_host_copy),
+                                        )
+                                        .flex_1()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                server_host_copy.clone(),
+                                            ));
+                                            this.data.set_banner(
+                                                true,
+                                                format!("已复制服务器 IP {}，请配置域名 A 记录", server_host_copy),
+                                            );
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(self.accent_btn("insp-reprobe", "重测").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.trigger_health_check_async(cx);
+                                        }),
+                                    )),
+                            )
+                        })
                         .child(
                             div()
                                 .pt_2()
@@ -1749,8 +1952,16 @@ impl FrpConsoleApp {
                                 .flex_wrap()
                                 .gap_1p5()
                                 .when(can_open, |row| {
-                                    row.child(self.subtle_btn("insp-open", "浏览器打开").on_click(
-                                        cx.listener(move |this, _, _, cx| {
+                                    row.child(
+                                        self.subtle_btn(
+                                            "insp-open",
+                                            if is_tcp_http_open {
+                                                "浏览器打开 (HTTP)"
+                                            } else {
+                                                "浏览器打开"
+                                            },
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Err(e) = open_url_in_browser(&open_addr) {
                                                 this.data.set_banner(
                                                     false,
@@ -1758,8 +1969,8 @@ impl FrpConsoleApp {
                                                 );
                                                 cx.notify();
                                             }
-                                        }),
-                                    ))
+                                        })),
+                                    )
                                 })
                                 .when(!pub_addr.is_empty(), |row| {
                                     row.child(self.subtle_btn("insp-copy", "复制地址").on_click(
@@ -3276,17 +3487,111 @@ impl FrpConsoleApp {
             ActiveModal::None => None,
             ActiveModal::ProxyEditor => {
                 let is_domain = matches!(self.proxy_type, ProxyType::Http | ProxyType::Https);
+                let target_conn = self
+                    .data
+                    .settings
+                    .connections
+                    .iter()
+                    .find(|c| c.id == self.proxy_conn_id)
+                    .or_else(|| self.data.settings.connections.first());
+                let target_host = target_conn
+                    .map(|c| c.host.clone())
+                    .unwrap_or_else(|| "服务器IP".into());
+                let is_managed_caddy =
+                    target_conn.is_some_and(|c| c.gateway_mode == GatewayMode::ManagedCaddy);
+                let is_gateway_https = target_conn.is_some_and(|c| {
+                    matches!(
+                        c.gateway_mode,
+                        GatewayMode::ManagedCaddy | GatewayMode::ExternalGateway
+                    )
+                });
+                let vhost_http_port = target_conn.map(|c| c.vhost_http_port).unwrap_or(8080);
+
+                let cur_name = self.p_name.read(cx).value().trim().to_string();
+                let cur_ip = {
+                    let s = self.p_local_ip.read(cx).value().trim().to_string();
+                    if s.is_empty() { "127.0.0.1".into() } else { s }
+                };
+                let cur_lport = self.p_local_port.read(cx).value().trim().to_string();
+                let cur_target = self.p_target.read(cx).value().trim().to_string();
+
+                // 推断常用根域名，辅助一键补全子域名（如 jellyfin.theysh.cn）
+                let suggested_domain: Option<String> = if is_domain && cur_target.is_empty() {
+                    self.infer_recent_root_domain().map(|root| {
+                        let sub = cur_name
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        if sub.is_empty() {
+                            format!("app.{}", root)
+                        } else {
+                            format!("{}.{}", sub, root)
+                        }
+                    })
+                } else {
+                    None
+                };
+
+                // 实时公网访问地址预览
+                let preview_text = if is_domain {
+                    let first_dom = cur_target
+                        .split([',', '，', ' '])
+                        .find(|s| !s.trim().is_empty())
+                        .unwrap_or("your-domain.com");
+                    let scheme = if is_gateway_https || self.proxy_type == ProxyType::Https {
+                        "https"
+                    } else {
+                        "http"
+                    };
+                    let port_suffix = if !is_gateway_https && scheme == "http" && vhost_http_port != 80 {
+                        format!(":{}", vhost_http_port)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{}://{}{}  →  {}:{}",
+                        scheme,
+                        first_dom,
+                        port_suffix,
+                        cur_ip,
+                        if cur_lport.is_empty() { "端口" } else { &cur_lport }
+                    )
+                } else {
+                    let rp = if cur_target.is_empty() {
+                        "远端端口"
+                    } else {
+                        &cur_target
+                    };
+                    format!(
+                        "{}:{}  →  {}:{}",
+                        target_host,
+                        rp,
+                        cur_ip,
+                        if cur_lport.is_empty() { "端口" } else { &cur_lport }
+                    )
+                };
+
+                let host_for_copy = target_host.clone();
+                let host_for_dns = target_host.clone();
+                let domain_for_dns = cur_target
+                    .split([',', '，', ' '])
+                    .find(|s| !s.trim().is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                let lport_for_copy = cur_lport.clone();
+
                 Some(
                     div()
                         .absolute()
                         .inset_0()
-                        .bg(hsla(0.0, 0.0, 0.0, 0.58))
+                        .bg(hsla(0.0, 0.0, 0.0, 0.56))
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(
                             div()
-                                .w(px(460.0))
+                                .w(px(520.0))
                                 .p_5()
                                 .rounded_xl()
                                 .bg(p.surface)
@@ -3330,6 +3635,7 @@ impl FrpConsoleApp {
                                                         };
                                                         b.on_click(cx.listener(move |this, _, _, cx| {
                                                             this.proxy_conn_id = cid.clone();
+                                                            this.proxy_dns_result = None;
                                                             cx.notify();
                                                         }))
                                                     },
@@ -3337,29 +3643,58 @@ impl FrpConsoleApp {
                                             )),
                                     )
                                 })
-                                .child(div().flex().items_center().gap_1p5().children(
-                                    [
-                                        ProxyType::Http,
-                                        ProxyType::Https,
-                                        ProxyType::Tcp,
-                                        ProxyType::Udp,
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, pt)| {
-                                        let active = self.proxy_type == pt;
-                                        let pt_c = pt.clone();
-                                        let b = if active {
-                                            self.accent_btn(("pt-btn", i), pt.badge_text())
-                                        } else {
-                                            self.subtle_btn(("pt-btn", i), pt.badge_text())
-                                        };
-                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.proxy_type = pt_c.clone();
-                                            cx.notify();
-                                        }))
-                                    }),
-                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(div().flex().items_center().gap_1p5().children(
+                                            [
+                                                ProxyType::Http,
+                                                ProxyType::Https,
+                                                ProxyType::Tcp,
+                                                ProxyType::Udp,
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, pt)| {
+                                                let active = self.proxy_type == pt;
+                                                let pt_c = pt.clone();
+                                                let label = match pt {
+                                                    ProxyType::Http => "HTTP · 域名",
+                                                    ProxyType::Https => "HTTPS · 域名",
+                                                    ProxyType::Tcp => "TCP · 端口直连",
+                                                    ProxyType::Udp => "UDP · 端口",
+                                                };
+                                                let b = if active {
+                                                    self.accent_btn(("pt-btn", i), label)
+                                                } else {
+                                                    self.subtle_btn(("pt-btn", i), label)
+                                                };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.proxy_type = pt_c.clone();
+                                                    this.proxy_dns_result = None;
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .rounded_md()
+                                                .bg(p.surface_alt)
+                                                .border_1()
+                                                .border_color(p.border_subtle)
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .child(if is_domain {
+                                                    "域名访问：适合网站 / 面板 / Jellyfin，自动走服务器 443 HTTPS 证书。若没有域名请直接切换到「TCP · 端口直连」。"
+                                                } else {
+                                                    "端口直连：无需域名与备案，直接通过 服务器IP:远端端口 访问（本地网页、SSH、远程桌面、游戏服均通用）。"
+                                                }),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -3388,7 +3723,7 @@ impl FrpConsoleApp {
                                         )
                                         .child(
                                             div()
-                                                .w(px(140.0))
+                                                .w(px(150.0))
                                                 .flex()
                                                 .flex_col()
                                                 .gap_1()
@@ -3405,19 +3740,211 @@ impl FrpConsoleApp {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap_1()
-                                        .child(div().text_xs().text_color(p.text_muted).child(
-                                            if is_domain {
-                                                "绑定域名（Caddy/外部网关模式下将自动走 443 HTTPS）"
-                                            } else {
-                                                "公网远端端口"
-                                            },
-                                        ))
-                                        .child(Input::new(&self.p_target).small()),
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(div().text_xs().text_color(p.text_muted).child(
+                                                    if is_domain {
+                                                        "绑定域名"
+                                                    } else {
+                                                        "公网远端端口（1~65535）"
+                                                    },
+                                                ))
+                                                .when(!is_domain && !lport_for_copy.is_empty(), |row| {
+                                                    let lp = lport_for_copy.clone();
+                                                    row.child(
+                                                        self.ghost_btn("pm-same-port", format!("同本地端口 ({})", lp))
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.p_target.update(cx, |s, cx| {
+                                                                    s.set_value(lp.clone(), window, cx);
+                                                                });
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                })
+                                                .when_some(suggested_domain, |row, dom| {
+                                                    row.child(
+                                                        self.ghost_btn("pm-fill-dom", format!("填入 {}", dom))
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.p_target.update(cx, |s, cx| {
+                                                                    s.set_value(dom.clone(), window, cx);
+                                                                });
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                }),
+                                        )
+                                        .child(Input::new(&self.p_target).small())
+                                        .when(is_domain, |box_el| {
+                                            box_el.child(
+                                                div()
+                                                    .p_2p5()
+                                                    .rounded_md()
+                                                    .bg(p.surface_alt)
+                                                    .border_1()
+                                                    .border_color(p.border_subtle)
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text_secondary)
+                                                                    .child(format!(
+                                                                        "请先将域名 A 记录指向 {}",
+                                                                        target_host
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .child(
+                                                                        self.subtle_btn("pm-copy-ip", "复制 IP")
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                cx.write_to_clipboard(
+                                                                                    ClipboardItem::new_string(host_for_copy.clone()),
+                                                                                );
+                                                                                this.data.set_banner(
+                                                                                    true,
+                                                                                    format!("已复制服务器 IP {}", host_for_copy),
+                                                                                );
+                                                                                cx.notify();
+                                                                            })),
+                                                                    )
+                                                                    .child(
+                                                                        self.accent_btn(
+                                                                            "pm-check-dns",
+                                                                            if self.proxy_dns_checking {
+                                                                                "检测中…"
+                                                                            } else {
+                                                                                "检测 DNS"
+                                                                            },
+                                                                        )
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.trigger_modal_dns_check(
+                                                                                domain_for_dns.clone(),
+                                                                                host_for_dns.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        })),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .when_some(self.proxy_dns_result.clone(), |el, (dom, res)| {
+                                                        let (fg, text) = match res {
+                                                            DnsCheckResult::Matched { resolved_ips } => (
+                                                                p.emerald,
+                                                                format!(
+                                                                    "✓ {} DNS 已生效（解析到 {}）",
+                                                                    dom,
+                                                                    resolved_ips.join(", ")
+                                                                ),
+                                                            ),
+                                                            DnsCheckResult::Mismatch {
+                                                                resolved_ips,
+                                                                expected_ip,
+                                                            } => (
+                                                                p.rose,
+                                                                format!(
+                                                                    "✗ DNS 指向错误：当前解析到 {}，应指向 {}（否则域名不生效且无法出证）",
+                                                                    resolved_ips.join(", "),
+                                                                    expected_ip
+                                                                ),
+                                                            ),
+                                                            DnsCheckResult::NotResolved { .. } => (
+                                                                p.amber,
+                                                                format!(
+                                                                    "⚠ 未查到 {} 的 A 记录，请先在域名服务商添加解析再等待生效",
+                                                                    dom
+                                                                ),
+                                                            ),
+                                                        };
+                                                        el.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(fg)
+                                                                .child(text),
+                                                        )
+                                                    }),
+                                            )
+                                        })
+                                        .when(!is_domain, |box_el| {
+                                            box_el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .child("提示：若公网无法访问，请检查云服务器安全组是否放行该远端端口"),
+                                            )
+                                        }),
+                                )
+                                .when(is_domain && is_managed_caddy, |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(p.surface_alt)
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_secondary)
+                                                    .child("保存后自动同步到服务器 Caddy（一步完成 HTTPS 出证）"),
+                                            )
+                                            .child(
+                                                self.toggle_switch("pm-auto-caddy", self.proxy_auto_sync_caddy)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.proxy_auto_sync_caddy =
+                                                            !this.proxy_auto_sync_caddy;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(p.cyan.opacity(0.08))
+                                        .border_1()
+                                        .border_color(p.cyan.opacity(0.28))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child("公网访问预览"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.cyan)
+                                                .child(preview_text),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .pt_2()
+                                        .pt_1()
                                         .flex()
                                         .justify_end()
                                         .gap_2()
@@ -3633,14 +4160,18 @@ fn short_status_badge(msg: &str) -> String {
         "隧道异常".into()
     } else if msg.starts_with("本地端口") {
         "本地不可达".into()
+    } else if msg.contains("DNS 指向错误") {
+        "DNS 指向错误".into()
+    } else if msg.contains("DNS 未解析") || msg.contains("域名未解析") {
+        "DNS 未解析".into()
+    } else if msg.contains("公网端口") {
+        "公网端口不通".into()
     } else if msg.contains("Caddy 证书") {
         "证书未就绪".into()
     } else if msg.contains("尚未同步") {
         "待同步 Caddy".into()
     } else if msg.contains("404") {
         "路径 404".into()
-    } else if msg.contains("域名未解析") {
-        "域名未解析".into()
     } else if msg.contains("超时") {
         "探测超时".into()
     } else if msg.chars().count() > 10 {
