@@ -100,7 +100,7 @@ fn load_embedded_icon() -> Option<Icon> {
     None
 }
 
-/// 兜底：生成 32x32 圆角深色底 + 青色 "F" 品牌托盘图标
+/// 兜底：生成 32x32 亮蓝渐变圆角 + 白色 `>_` 品牌托盘图标
 fn build_brand_icon() -> Option<Icon> {
     const W: usize = 32;
     const H: usize = 32;
@@ -109,34 +109,32 @@ fn build_brand_icon() -> Option<Icon> {
     for y in 0..H {
         for x in 0..W {
             let idx = (y * W + x) * 4;
-            let in_corner = (x < 4 && y < 4 && (4 - x) * (4 - x) + (4 - y) * (4 - y) > 16)
-                || (x >= W - 4 && y < 4 && (x - (W - 5)) * (x - (W - 5)) + (4 - y) * (4 - y) > 16)
-                || (x < 4 && y >= H - 4 && (4 - x) * (4 - x) + (y - (H - 5)) * (y - (H - 5)) > 16)
-                || (x >= W - 4
-                    && y >= H - 4
-                    && (x - (W - 5)) * (x - (W - 5)) + (y - (H - 5)) * (y - (H - 5)) > 16);
+            let in_corner = (x < 5 && y < 5 && (5 - x) * (5 - x) + (5 - y) * (5 - y) > 25)
+                || (x >= W - 5 && y < 5 && (x - (W - 6)) * (x - (W - 6)) + (5 - y) * (5 - y) > 25)
+                || (x < 5 && y >= H - 5 && (5 - x) * (5 - x) + (y - (H - 6)) * (y - (H - 6)) > 25)
+                || (x >= W - 5
+                    && y >= H - 5
+                    && (x - (W - 6)) * (x - (W - 6)) + (y - (H - 6)) * (y - (H - 6)) > 25);
             if in_corner {
                 continue;
             }
-            let is_border = x == 1 || x == W - 2 || y == 1 || y == H - 2;
-            let is_f = ((10..=13).contains(&x) && (7..=24).contains(&y))
-                || ((7..=10).contains(&y) && (10..=22).contains(&x))
-                || ((14..=17).contains(&y) && (10..=20).contains(&x));
+            let in_frame_outer = (5..=26).contains(&x) && (8..=23).contains(&y);
+            let in_frame_inner = (7..=24).contains(&x) && (10..=21).contains(&y);
+            let is_frame = in_frame_outer && !in_frame_inner;
+            let is_chev = ((x == 10 || x == 11) && (y == 12 || y == 13 || y == 18 || y == 19))
+                || ((x == 12 || x == 13) && (y == 14 || y == 15 || y == 16 || y == 17));
+            let is_bar = (16..=22).contains(&x) && (18..=19).contains(&y);
 
-            if is_f {
-                rgba[idx] = 0x38;
-                rgba[idx + 1] = 0xbd;
-                rgba[idx + 2] = 0xf8;
-                rgba[idx + 3] = 0xff;
-            } else if is_border {
-                rgba[idx] = 0x2a;
-                rgba[idx + 1] = 0x56;
-                rgba[idx + 2] = 0x72;
+            if is_frame || is_chev || is_bar {
+                rgba[idx] = 0xff;
+                rgba[idx + 1] = 0xff;
+                rgba[idx + 2] = 0xff;
                 rgba[idx + 3] = 0xff;
             } else {
-                rgba[idx] = 0x16;
-                rgba[idx + 1] = 0x18;
-                rgba[idx + 2] = 0x1d;
+                let t = ((x + y) as f32 / ((W + H - 2) as f32)).clamp(0.0, 1.0);
+                rgba[idx] = (34.0 * (1.0 - t)) as u8;
+                rgba[idx + 1] = (178.0 * (1.0 - t) + 58.0 * t) as u8;
+                rgba[idx + 2] = (255.0 * (1.0 - t) + 214.0 * t) as u8;
                 rgba[idx + 3] = 0xff;
             }
         }

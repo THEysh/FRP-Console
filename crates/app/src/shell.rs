@@ -107,6 +107,8 @@ pub struct FrpConsoleApp {
     proxy_auto_sync_caddy: bool,
     proxy_dns_checking: bool,
     proxy_dns_result: Option<(String, DnsCheckResult)>,
+    proxy_modal_error: Option<String>,
+    server_modal_error: Option<String>,
 
     editing_server_id: Option<String>,
     s_name: Entity<InputState>,
@@ -159,11 +161,25 @@ impl FrpConsoleApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("留空自动从服务器读取 / 部署时生成"));
 
         let sub = cx.observe(&search_input, |_, _, cx| cx.notify());
-        let sub_pn = cx.observe(&p_name, |_, _, cx| cx.notify());
-        let sub_pip = cx.observe(&p_local_ip, |_, _, cx| cx.notify());
-        let sub_pp = cx.observe(&p_local_port, |_, _, cx| cx.notify());
+        let sub_pn = cx.observe(&p_name, |this, _, cx| {
+            this.proxy_modal_error = None;
+            cx.notify();
+        });
+        let sub_pip = cx.observe(&p_local_ip, |this, _, cx| {
+            this.proxy_modal_error = None;
+            cx.notify();
+        });
+        let sub_pp = cx.observe(&p_local_port, |this, _, cx| {
+            this.proxy_modal_error = None;
+            cx.notify();
+        });
         let sub_pt = cx.observe(&p_target, |this, _, cx| {
             this.proxy_dns_result = None;
+            this.proxy_modal_error = None;
+            cx.notify();
+        });
+        let sub_sh = cx.observe(&s_host, |this, _, cx| {
+            this.server_modal_error = None;
             cx.notify();
         });
         let first_conn_id = data
@@ -200,6 +216,8 @@ impl FrpConsoleApp {
             proxy_auto_sync_caddy: true,
             proxy_dns_checking: false,
             proxy_dns_result: None,
+            proxy_modal_error: None,
+            server_modal_error: None,
             editing_server_id: None,
             s_name,
             s_host,
@@ -210,7 +228,7 @@ impl FrpConsoleApp {
             s_token,
             log_source: LogSource::App,
             remote_logs: vec![],
-            _subscriptions: vec![sub, sub_pn, sub_pip, sub_pp, sub_pt],
+            _subscriptions: vec![sub, sub_pn, sub_pip, sub_pp, sub_pt, sub_sh],
         };
 
         // 后台静默定时三层探测（间隔跟随设置里的 poll_interval_secs）
@@ -821,7 +839,20 @@ impl FrpConsoleApp {
         self.proxy_auto_sync_caddy = true;
         self.proxy_dns_checking = false;
         self.proxy_dns_result = None;
+        self.proxy_modal_error = None;
         self.modal = ActiveModal::ProxyEditor;
+        cx.notify();
+    }
+
+    /// 从服务器详情页直接为指定节点打开新增代理弹窗（自动预选当前服务器）
+    fn open_add_proxy_for_conn(
+        &mut self,
+        conn_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_proxy_modal("", None, window, cx);
+        self.proxy_conn_id = conn_id.to_string();
         cx.notify();
     }
 
@@ -852,6 +883,7 @@ impl FrpConsoleApp {
         self.proxy_auto_sync_caddy = true;
         self.proxy_dns_checking = false;
         self.proxy_dns_result = None;
+        self.proxy_modal_error = None;
         self.modal = ActiveModal::ProxyEditor;
         cx.notify();
     }
@@ -928,19 +960,32 @@ impl FrpConsoleApp {
             custom_domains: custom_domains.clone(),
             use_compression: true,
         };
-        let orig = self.editing_proxy_orig.clone();
+        // 校验失败时保留弹窗与所有已填内容，在弹窗内直接高亮错误提示，避免用户白填
+        if let Err(e) = cfg.validate() {
+            self.proxy_modal_error = Some(e.to_string());
+            cx.notify();
+            return;
+        }
         let cid = self.proxy_conn_id.clone();
+        let Some(target_conn) = self
+            .data
+            .settings
+            .connections
+            .iter()
+            .find(|c| c.id == cid)
+        else {
+            self.proxy_modal_error = Some("目标服务器节点不存在，请先在「服务器」页添加节点".into());
+            cx.notify();
+            return;
+        };
+
+        let orig = self.editing_proxy_orig.clone();
         let should_auto_sync = self.proxy_auto_sync_caddy
             && matches!(self.proxy_type, ProxyType::Http | ProxyType::Https)
             && custom_domains.iter().any(|d| !d.contains('*'))
-            && self
-                .data
-                .settings
-                .connections
-                .iter()
-                .find(|c| c.id == cid)
-                .is_some_and(|c| c.gateway_mode == GatewayMode::ManagedCaddy);
+            && target_conn.gateway_mode == GatewayMode::ManagedCaddy;
 
+        self.proxy_modal_error = None;
         self.data.save_proxy(&cid, cfg, orig.as_deref());
         self.modal = ActiveModal::None;
         if should_auto_sync {
@@ -989,6 +1034,7 @@ impl FrpConsoleApp {
             self.s_token
                 .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         }
+        self.server_modal_error = None;
         self.modal = ActiveModal::ServerEditor;
         cx.notify();
     }
@@ -996,10 +1042,11 @@ impl FrpConsoleApp {
     fn submit_server_modal(&mut self, cx: &mut Context<Self>) {
         let host = self.s_host.read(cx).value().trim().to_string();
         if host.is_empty() {
-            self.data.set_banner(false, "服务器地址不能为空");
+            self.server_modal_error = Some("服务器地址不能为空，请填写公网 IP 或域名".into());
             cx.notify();
             return;
         }
+        self.server_modal_error = None;
         let name_raw = self.s_name.read(cx).value().trim().to_string();
         let name = if name_raw.is_empty() {
             host.clone()
@@ -1109,18 +1156,16 @@ impl FrpConsoleApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .size(px(18.0))
+                                    .size(px(20.0))
                                     .rounded_md()
-                                    .bg(p.cyan.opacity(0.18))
-                                    .border_1()
-                                    .border_color(p.cyan.opacity(0.45))
+                                    .bg(rgb(0x0d6efd))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(p.cyan)
-                                    .child("F"),
+                                    .text_color(rgb(0xffffff))
+                                    .child(">_"),
                             )
                             .child(
                                 div()
@@ -2204,6 +2249,10 @@ impl FrpConsoleApp {
         let cid_del = c.id.clone();
         let cid_log_frps = c.id.clone();
         let cid_log_caddy = c.id.clone();
+        let cid_add_proxy_hdr = c.id.clone();
+        let cid_add_proxy_card = c.id.clone();
+        let cid_goto_proxies_kpi = c.id.clone();
+        let cid_goto_proxies_card = c.id.clone();
         let host = c.host.clone();
         let ssh_port = c.ssh_port;
         let ssh_user = c.ssh_user.clone();
@@ -2211,12 +2260,15 @@ impl FrpConsoleApp {
 
         let report = self.data.server_reports.get(&c.id).cloned();
         let last_err = self.data.server_errors.get(&c.id).cloned();
-        let proxy_cnt = self
+        let node_proxies: Vec<(usize, ProxyItem)> = self
             .data
             .proxies
             .iter()
-            .filter(|x| x.connection_id == c.id)
-            .count();
+            .enumerate()
+            .filter(|(_, x)| x.connection_id == c.id)
+            .map(|(i, x)| (i, x.clone()))
+            .collect();
+        let proxy_cnt = node_proxies.len();
         let pending_cnt = self
             .data
             .proxies
@@ -2520,16 +2572,167 @@ impl FrpConsoleApp {
                                 format!(":{} / :{}", c.frp_port, c.vhost_http_port),
                                 p.text,
                             ))
-                            .child(metric_kv(
-                                "挂载代理数",
-                                format!("{} 条", proxy_cnt),
-                                p.cyan,
-                            ))
+                            .child(
+                                div()
+                                    .id("ws-kpi-proxies")
+                                    .flex_1()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(p.surface_alt)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(p.hover.opacity(0.75)).border_color(p.cyan.opacity(0.45)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.data.active_conn_filter = Some(cid_goto_proxies_kpi.clone());
+                                        this.tab = NavTab::Proxies;
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_xs().text_color(p.text_muted).child("挂载代理数"))
+                                            .child(div().text_xs().text_color(p.cyan).child("管理 →")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.cyan)
+                                            .child(format!("{} 条", proxy_cnt)),
+                                    ),
+                            )
                             .child(metric_kv(
                                 "已同步 Caddy 域名",
                                 format!("{} 个", c.caddy_synced_domains.len()),
                                 p.violet,
                             )),
+                    )
+                    // 本节点代理快捷入口卡片（支持直接为当前服务器新增代理或跳转查看）
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(p.surface_alt)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child(format!("本节点代理映射（{}）", proxy_cnt)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(proxy_cnt > 0, |row| {
+                                                let cid = cid_goto_proxies_card.clone();
+                                                row.child(self.ghost_btn("ws-view-proxies", "查看全部 →").on_click(
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.data.active_conn_filter = Some(cid.clone());
+                                                        this.tab = NavTab::Proxies;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                            })
+                                            .child(
+                                                self.accent_btn("ws-card-add-proxy", "+ 为此节点添加代理")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.open_add_proxy_for_conn(
+                                                            &cid_add_proxy_card,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .when(node_proxies.is_empty(), |box_el| {
+                                box_el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child("当前节点还没有代理映射，点击右上角「+ 为此节点添加代理」即可直接配置域名或端口穿透。"),
+                                )
+                            })
+                            .when(!node_proxies.is_empty(), |box_el| {
+                                box_el.child(div().flex().flex_col().gap_1().children(
+                                    node_proxies.into_iter().take(4).map(|(orig_idx, item)| {
+                                        let dot = match item.health {
+                                            HealthStatus::Healthy { .. } => p.emerald,
+                                            HealthStatus::Warning(_) => p.amber,
+                                            HealthStatus::Unhealthy(_) => p.rose,
+                                            HealthStatus::Unchecked => p.text_muted,
+                                        };
+                                        let cid_item = item.connection_id.clone();
+                                        div()
+                                            .id(("ws-np-row", orig_idx))
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .cursor_pointer()
+                                            .hover(|h| h.bg(p.hover.opacity(0.6)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.data.active_conn_filter = Some(cid_item.clone());
+                                                this.selected_proxy_idx = Some(orig_idx);
+                                                this.show_inspector = true;
+                                                this.tab = NavTab::Proxies;
+                                                cx.notify();
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(div().size(px(6.0)).rounded_full().bg(dot))
+                                                    .child(
+                                                        div()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(p.text)
+                                                            .child(item.name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .bg(p.surface_alt)
+                                                            .text_color(p.text_muted)
+                                                            .child(item.proxy_type.badge_text()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(p.cyan)
+                                                    .child(item.public_address),
+                                            )
+                                    }),
+                                ))
+                            }),
                     )
                     // 底部清爽运维操作条
                     .child(
@@ -2807,6 +3010,11 @@ impl FrpConsoleApp {
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .child(self.accent_btn("ws-hdr-add-proxy", "+ 添加代理").on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_add_proxy_for_conn(&cid_add_proxy_hdr, window, cx);
+                                }),
+                            ))
                             .child({
                                 let btn = if c.tunnel_running {
                                     self.subtle_btn("ws-tun-toggle", "停止隧道")
@@ -3942,6 +4150,21 @@ impl FrpConsoleApp {
                                                 .child(preview_text),
                                         ),
                                 )
+                                .when_some(self.proxy_modal_error.clone(), |el, err| {
+                                    el.child(
+                                        div()
+                                            .px_2p5()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(p.rose.opacity(0.12))
+                                            .border_1()
+                                            .border_color(p.rose.opacity(0.45))
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.rose)
+                                            .child(format!("无法保存：{}", err)),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .pt_1()
@@ -3950,6 +4173,7 @@ impl FrpConsoleApp {
                                         .gap_2()
                                         .child(self.subtle_btn("pm-cancel", "取消").on_click(
                                             cx.listener(|this, _, _, cx| {
+                                                this.proxy_modal_error = None;
                                                 this.modal = ActiveModal::None;
                                                 cx.notify();
                                             }),
@@ -4087,6 +4311,21 @@ impl FrpConsoleApp {
                                             .child(Input::new(&self.s_token).small()),
                                     ),
                             )
+                            .when_some(self.server_modal_error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(p.rose.opacity(0.12))
+                                        .border_1()
+                                        .border_color(p.rose.opacity(0.45))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.rose)
+                                        .child(format!("无法保存：{}", err)),
+                                )
+                            })
                             .child(
                                 div()
                                     .pt_2()
@@ -4095,6 +4334,7 @@ impl FrpConsoleApp {
                                     .gap_2()
                                     .child(self.subtle_btn("sm-cancel", "取消").on_click(
                                         cx.listener(|this, _, _, cx| {
+                                            this.server_modal_error = None;
                                             this.modal = ActiveModal::None;
                                             cx.notify();
                                         }),
