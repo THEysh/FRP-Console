@@ -97,12 +97,11 @@ fn sanitize_id(raw: &str) -> String {
 /// 自动发现本机可用的 `frpc.exe`（优先当前 exe 同级 resources，其次系统 PATH，再兜底已有安装目录）
 pub fn discover_frpc_binary() -> Option<String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             candidates.push(dir.join("frpc.exe"));
             candidates.push(dir.join("resources").join("frpc").join("frpc.exe"));
         }
-    }
     if let Some(local_app) = dirs::data_local_dir() {
         candidates.push(
             local_app

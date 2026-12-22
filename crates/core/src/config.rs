@@ -97,11 +97,10 @@ impl FrpcConfig {
             out.push_str(&format!("type = {:?}\n", p.proxy_type.as_toml_str()));
             out.push_str(&format!("localIP = {:?}\n", p.local_ip));
             out.push_str(&format!("localPort = {}\n", p.local_port));
-            if let Some(rp) = p.remote_port {
-                if matches!(p.proxy_type, ProxyType::Tcp | ProxyType::Udp) {
+            if let Some(rp) = p.remote_port
+                && matches!(p.proxy_type, ProxyType::Tcp | ProxyType::Udp) {
                     out.push_str(&format!("remotePort = {}\n", rp));
                 }
-            }
             if !p.custom_domains.is_empty() && matches!(p.proxy_type, ProxyType::Http | ProxyType::Https) {
                 let doms: Vec<String> = p
                     .custom_domains

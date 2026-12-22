@@ -38,8 +38,7 @@ pub fn check_for_update(current_version: &str) -> Option<UpdateInfo> {
     if let Ok(resp) = ureq::get(RAINYUN_LATEST_YML)
         .timeout(Duration::from_secs(4))
         .call()
-    {
-        if let Ok(text) = resp.into_string() {
+        && let Ok(text) = resp.into_string() {
             let mut ver = String::new();
             let mut path = String::new();
             for line in text.lines() {
@@ -65,14 +64,12 @@ pub fn check_for_update(current_version: &str) -> Option<UpdateInfo> {
                 });
             }
         }
-    }
 
     if let Ok(resp) = ureq::get(GITHUB_LATEST_API)
         .set("User-Agent", "FRP-Console-v2")
         .timeout(Duration::from_secs(5))
         .call()
-    {
-        if let Ok(rel) = resp.into_json::<GhRelease>() {
+        && let Ok(rel) = resp.into_json::<GhRelease>() {
             let ver = rel.tag_name.trim_start_matches('v').to_string();
             if is_newer_version(current_version, &ver) {
                 return Some(UpdateInfo {
@@ -82,7 +79,6 @@ pub fn check_for_update(current_version: &str) -> Option<UpdateInfo> {
                 });
             }
         }
-    }
     None
 }
 

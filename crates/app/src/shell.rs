@@ -1209,11 +1209,10 @@ impl FrpConsoleApp {
             .iter()
             .enumerate()
             .filter(|(_, item)| {
-                if let Some(ref cid) = self.data.active_conn_filter {
-                    if &item.connection_id != cid {
+                if let Some(ref cid) = self.data.active_conn_filter
+                    && &item.connection_id != cid {
                         return false;
                     }
-                }
                 if query.is_empty() {
                     return true;
                 }
@@ -2782,11 +2781,10 @@ fn probe_all_in_background(
 ) -> HashMap<(String, String), HealthStatus> {
     let mut rt_maps = HashMap::new();
     for conn in &conns {
-        if conn.tunnel_running {
-            if let Ok(m) = fetch_runtime_status(conn) {
+        if conn.tunnel_running
+            && let Ok(m) = fetch_runtime_status(conn) {
                 rt_maps.insert(conn.id.clone(), m);
             }
-        }
     }
     let mut out = HashMap::new();
     for item in &proxies {

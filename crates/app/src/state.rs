@@ -159,13 +159,11 @@ impl AppData {
         } else {
             self.settings.connections.push(conn.clone());
         }
-        if let Some(pw) = ssh_password {
-            if !pw.is_empty() {
-                if let Err(e) = save_ssh_secret(&cid, &pw) {
+        if let Some(pw) = ssh_password
+            && !pw.is_empty()
+                && let Err(e) = save_ssh_secret(&cid, &pw) {
                     self.set_banner(false, format!("保存 SSH 凭据失败: {}", e));
                 }
-            }
-        }
         let proxies = self.proxies_by_conn.entry(cid.clone()).or_default().clone();
         if let Err(e) = save_connection_config(&conn, &proxies) {
             self.set_banner(false, format!("写入 frpc.toml 失败: {}", e));

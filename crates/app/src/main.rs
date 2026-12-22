@@ -45,10 +45,10 @@ fn main() {
                         if let Some(action) = _keep_alive.poll_event() {
                             match action {
                                 TrayAction::Show => {
-                                    let _ = cx.update(|cx| cx.activate(true));
+                                    cx.update(|cx| cx.activate(true));
                                 }
                                 TrayAction::Quit => {
-                                    let _ = cx.update(|cx| cx.quit());
+                                    cx.update(|cx| cx.quit());
                                     break;
                                 }
                             }

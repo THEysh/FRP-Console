@@ -75,9 +75,9 @@ fn build_brand_icon() -> Option<Icon> {
             }
             // 深炭黑底 (#16181d) + 细青色边框 + 青色 "F" 字母 (#38bdf8)
             let is_border = x == 1 || x == W - 2 || y == 1 || y == H - 2;
-            let is_f = (x >= 10 && x <= 13 && y >= 7 && y <= 24)
-                || (y >= 7 && y <= 10 && x >= 10 && x <= 22)
-                || (y >= 14 && y <= 17 && x >= 10 && x <= 20);
+            let is_f = ((10..=13).contains(&x) && (7..=24).contains(&y))
+                || ((7..=10).contains(&y) && (10..=22).contains(&x))
+                || ((14..=17).contains(&y) && (10..=20).contains(&x));
 
             if is_f {
                 rgba[idx] = 0x38;
