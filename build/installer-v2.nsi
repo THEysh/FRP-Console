@@ -1,3 +1,5 @@
+Unicode true
+
 !include "MUI2.nsh"
 
 !define APP_NAME "FRP 控制台"
@@ -12,7 +14,6 @@ Name "${APP_NAME} ${APP_VERSION}"
 OutFile "FRP-Console-Setup-${APP_VERSION}-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\FRP-Console-v2"
 RequestExecutionLevel user
-Unicode true
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
