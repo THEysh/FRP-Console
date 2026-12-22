@@ -1,0 +1,294 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use serde::{Deserialize, Serialize};
+
+use crate::models::ServerConnection;
+
+/// FRP-Console v2 持久化设置（独立存储在 `%LOCALAPPDATA%\frp-console-v2\settings.json`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub frpc_path: String,
+    #[serde(default = "default_true")]
+    pub dark_mode: bool,
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default = "default_true")]
+    pub auto_reload: bool,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    #[serde(default = "default_poll_secs")]
+    pub poll_interval_secs: u64,
+    #[serde(default)]
+    pub connections: Vec<ServerConnection>,
+}
+
+fn default_version() -> u32 {
+    2
+}
+fn default_true() -> bool {
+    true
+}
+fn default_poll_secs() -> u64 {
+    3
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            frpc_path: discover_frpc_binary().unwrap_or_default(),
+            dark_mode: true,
+            launch_at_login: false,
+            auto_reload: true,
+            auto_reconnect: true,
+            poll_interval_secs: 3,
+            connections: vec![],
+        }
+    }
+}
+
+/// 获取 v2 独立数据目录（Windows: `%LOCALAPPDATA%\frp-console-v2`）
+pub fn data_dir() -> PathBuf {
+    if let Some(base) = dirs::data_local_dir() {
+        return base.join("frp-console-v2");
+    }
+    PathBuf::from(".frp-console-v2")
+}
+
+pub fn settings_file() -> PathBuf {
+    data_dir().join("settings.json")
+}
+
+pub fn secrets_file() -> PathBuf {
+    data_dir().join("secrets.json")
+}
+
+pub fn connection_dir(conn_id: &str) -> PathBuf {
+    data_dir().join("connections").join(sanitize_id(conn_id))
+}
+
+pub fn connection_config_path(conn_id: &str) -> PathBuf {
+    connection_dir(conn_id).join("frpc.toml")
+}
+
+pub fn connection_log_path(conn_id: &str) -> PathBuf {
+    connection_dir(conn_id).join("frpc.log")
+}
+
+fn sanitize_id(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        "default".into()
+    } else {
+        clean
+    }
+}
+
+/// 自动发现本机可用的 `frpc.exe`（优先当前 exe 同级 resources，其次系统 PATH，再兜底已有安装目录）
+pub fn discover_frpc_binary() -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("frpc.exe"));
+            candidates.push(dir.join("resources").join("frpc").join("frpc.exe"));
+        }
+    }
+    if let Some(local_app) = dirs::data_local_dir() {
+        candidates.push(
+            local_app
+                .join("Programs")
+                .join("FRP-Console")
+                .join("resources")
+                .join("frpc")
+                .join("frpc.exe"),
+        );
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for part in std::env::split_paths(&path_var) {
+            candidates.push(part.join(if cfg!(windows) { "frpc.exe" } else { "frpc" }));
+        }
+    }
+    for path in candidates {
+        if path.is_file() {
+            return Some(path.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// 原子写文件（写临时文件后 rename，防断电/崩溃写坏配置）
+pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("创建目录失败: {}", parent.display()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, content).with_context(|| format!("写入临时文件失败: {}", tmp.display()))?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path).with_context(|| format!("原子替换文件失败: {}", path.display()))?;
+    Ok(())
+}
+
+pub fn load_settings() -> AppSettings {
+    let path = settings_file();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return AppSettings::default();
+    };
+    let mut cfg: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
+    if cfg.frpc_path.trim().is_empty() {
+        cfg.frpc_path = discover_frpc_binary().unwrap_or_default();
+    }
+    cfg
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<()> {
+    let json = serde_json::to_string_pretty(settings)?;
+    write_atomic(&settings_file(), json.as_bytes())
+}
+
+/// 分配下一个未被占用的本地 frpc 管理端口（7400 起）
+pub fn next_admin_port(connections: &[ServerConnection]) -> u16 {
+    let used: Vec<u16> = connections.iter().map(|c| c.admin_port).collect();
+    for p in 7400..7500 {
+        if !used.contains(&p) {
+            return p;
+        }
+    }
+    7499
+}
+
+// ---------------- Windows DPAPI 凭据加密存储 ----------------
+
+#[cfg(windows)]
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    };
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: plain.len() as u32,
+        pbData: plain.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            ptr::null(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 {
+        anyhow::bail!("Windows DPAPI 加密失败");
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let out = slice.to_vec();
+    unsafe {
+        LocalFree(out_blob.pbData as _);
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+    };
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cipher.len() as u32,
+        pbData: cipher.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 {
+        anyhow::bail!("Windows DPAPI 解密失败");
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let out = slice.to_vec();
+    unsafe {
+        LocalFree(out_blob.pbData as _);
+    }
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>> {
+    Ok(plain.to_vec())
+}
+
+#[cfg(not(windows))]
+fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
+    Ok(cipher.to_vec())
+}
+
+pub fn save_ssh_secret(conn_id: &str, password: &str) -> Result<()> {
+    let path = secrets_file();
+    let mut map: HashMap<String, String> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if password.is_empty() {
+        map.remove(conn_id);
+    } else {
+        let encrypted = dpapi_protect(password.as_bytes())?;
+        map.insert(conn_id.to_string(), B64.encode(encrypted));
+    }
+    write_atomic(&path, serde_json::to_string_pretty(&map)?.as_bytes())
+}
+
+pub fn read_ssh_secret(conn_id: &str) -> Option<String> {
+    let raw = fs::read_to_string(secrets_file()).ok()?;
+    let map: HashMap<String, String> = serde_json::from_str(&raw).ok()?;
+    let b64 = map.get(conn_id)?;
+    let cipher = B64.decode(b64).ok()?;
+    let plain = dpapi_unprotect(&cipher).ok()?;
+    String::from_utf8(plain).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpapi_roundtrip() {
+        let secret = "my-super-secret-ssh-pass-2026";
+        let enc = dpapi_protect(secret.as_bytes()).expect("protect");
+        let dec = dpapi_unprotect(&enc).expect("unprotect");
+        assert_eq!(String::from_utf8(dec).unwrap(), secret);
+    }
+}

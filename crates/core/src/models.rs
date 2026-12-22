@@ -24,9 +24,10 @@ impl GatewayMode {
 }
 
 /// 代理协议类型
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyType {
+    #[default]
     Tcp,
     Udp,
     Http,
@@ -40,6 +41,24 @@ impl ProxyType {
             Self::Udp => "UDP",
             Self::Http => "HTTP",
             Self::Https => "HTTPS",
+        }
+    }
+
+    pub fn as_toml_str(&self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "udp" => Self::Udp,
+            "http" => Self::Http,
+            "https" => Self::Https,
+            _ => Self::Tcp,
         }
     }
 }
@@ -75,14 +94,56 @@ pub struct ServerConnection {
     pub id: String,
     pub name: String,
     pub host: String,
+    #[serde(default = "default_ssh_port")]
     pub ssh_port: u16,
+    #[serde(default = "default_ssh_user")]
     pub ssh_user: String,
+    #[serde(default = "default_frp_port")]
     pub frp_port: u16,
+    #[serde(default)]
+    pub auth_token: String,
+    #[serde(default = "default_admin_port")]
+    pub admin_port: u16,
+    #[serde(default = "default_admin_user")]
+    pub admin_user: String,
+    #[serde(default = "default_admin_pass")]
+    pub admin_password: String,
+    #[serde(default = "default_vhost_http_port")]
     pub vhost_http_port: u16,
+    #[serde(default)]
     pub gateway_mode: GatewayMode,
     /// 持久化：最后一次确认已写入服务器 `/etc/caddy/conf.d/frp-console.caddy` 的域名清单
+    #[serde(default)]
     pub caddy_synced_domains: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(skip)]
     pub tunnel_running: bool,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+fn default_ssh_user() -> String {
+    "root".into()
+}
+fn default_frp_port() -> u16 {
+    7000
+}
+fn default_admin_port() -> u16 {
+    7400
+}
+fn default_admin_user() -> String {
+    "admin".into()
+}
+fn default_admin_pass() -> String {
+    "frp-console-v2".into()
+}
+fn default_vhost_http_port() -> u16 {
+    8080
+}
+fn default_true() -> bool {
+    true
 }
 
 impl ServerConnection {
@@ -93,9 +154,21 @@ impl ServerConnection {
             .iter()
             .any(|d| d.trim().eq_ignore_ascii_case(&needle))
     }
+
+    /// 记录最新已同步的 Caddy 域名列表（去重、小写化）
+    pub fn set_caddy_synced_domains(&mut self, domains: Vec<String>) {
+        let mut out = Vec::new();
+        for d in domains {
+            let clean = d.trim().to_ascii_lowercase();
+            if !clean.is_empty() && !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+        self.caddy_synced_domains = out;
+    }
 }
 
-/// 代理映射条目
+/// 代理映射条目（UI 与运行时联合视图）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyItem {
     pub name: String,
@@ -154,9 +227,14 @@ mod tests {
             ssh_port: 22,
             ssh_user: "root".into(),
             frp_port: 7000,
+            auth_token: "tok".into(),
+            admin_port: 7400,
+            admin_user: "admin".into(),
+            admin_password: "pw".into(),
             vhost_http_port: 8080,
             gateway_mode: GatewayMode::ManagedCaddy,
             caddy_synced_domains: vec!["finder.theysh.cn".into()],
+            enabled: true,
             tunnel_running: true,
         };
 
