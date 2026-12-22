@@ -1,5 +1,14 @@
+use std::collections::HashMap;
+
 use frp_core::{
-    CaddySyncState, GatewayMode, HealthStatus, ProxyItem, ProxyType, ServerConnection,
+    AppSettings, CaddySyncState, FrpcManager, GatewayMode, HealthStatus, ListeningPort,
+    ProxyConfig, ProxyItem, ProxyType, ServerConnection, UpdateInfo,
+    config::{load_connection_proxies, save_connection_config, to_proxy_item},
+    discovery::scan_listening_ports,
+    frpc::fetch_runtime_status,
+    health::check_proxy_health,
+    logs::read_frpc_log_tail,
+    settings::{load_settings, next_admin_port, save_settings, save_ssh_secret},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,136 +36,101 @@ impl NavTab {
             Self::Overview => "概览",
             Self::Proxies => "代理映射",
             Self::Discovery => "服务发现",
-            Self::Server => "服务器管理",
-            Self::Logs => "实时日志",
+            Self::Server => "服务器",
+            Self::Logs => "日志",
             Self::Settings => "设置",
-        }
-    }
-
-    pub fn subtitle(self) -> &'static str {
-        match self {
-            Self::Overview => "多连接隧道与公网网关运行总览",
-            Self::Proxies => "全量代理视图 · 支持显式 Caddy 同步状态与一键同步",
-            Self::Discovery => "扫描本机监听端口，一键发布到公网（Phase 2 接入真实扫描）",
-            Self::Server => "SSH 单次 RTT 管理 · frps 一键部署 · Caddy 自动 HTTPS / 外部网关共存",
-            Self::Logs => "本地 frpc 与远端 frps / Caddy 实时日志流",
-            Self::Settings => "外观主题、开机自启与自动更新配置",
         }
     }
 }
 
 pub struct AppData {
-    pub connections: Vec<ServerConnection>,
+    pub settings: AppSettings,
+    pub proxies_by_conn: HashMap<String, Vec<ProxyConfig>>,
     pub proxies: Vec<ProxyItem>,
     pub active_conn_filter: Option<String>,
+    pub frpc: FrpcManager,
+    pub listeners: Vec<ListeningPort>,
     pub logs: Vec<String>,
+    pub frpc_logs: Vec<String>,
+    pub selected_log_conn: Option<String>,
+    pub status_banner: Option<(bool, String)>,
+    pub update_info: Option<UpdateInfo>,
+    pub update_checked_msg: String,
 }
 
 impl AppData {
-    /// Phase 1 演示数据：用于立即验证 GPUI 渲染、中文输入法搜索与 Caddy 待同步交互闭环
-    pub fn demo() -> Self {
-        let conn_cd = ServerConnection {
-            id: "c-chengdu".into(),
-            name: "成都节点".into(),
-            host: "8.137.92.155".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            frp_port: 7000,
-            vhost_http_port: 8080,
-            gateway_mode: GatewayMode::ManagedCaddy,
-            caddy_synced_domains: vec!["finder.theysh.cn".into()],
-            tunnel_running: true,
+    pub fn load() -> Self {
+        let settings = load_settings();
+        let mut proxies_by_conn = HashMap::new();
+        for conn in &settings.connections {
+            let list = load_connection_proxies(&conn.id);
+            proxies_by_conn.insert(conn.id.clone(), list);
+        }
+        let selected_log_conn = settings.connections.first().map(|c| c.id.clone());
+        let mut this = Self {
+            settings,
+            proxies_by_conn,
+            proxies: vec![],
+            active_conn_filter: None,
+            frpc: FrpcManager::new(),
+            listeners: vec![],
+            logs: vec![format!(
+                "[启动] FRP-Console v2 已加载 · 数据目录: {}",
+                frp_core::settings::data_dir().display()
+            )],
+            frpc_logs: vec![],
+            selected_log_conn,
+            status_banner: None,
+            update_info: None,
+            update_checked_msg: String::new(),
         };
+        if this.settings.frpc_path.is_empty() {
+            this.push_log("[提示] 未自动发现 frpc.exe，请在设置中配置或放入 resources/frpc/frpc.exe");
+        } else {
+            let p = this.settings.frpc_path.clone();
+            this.push_log(format!("[就绪] frpc 路径: {}", p));
+        }
+        this.rebuild_proxy_items();
+        this.refresh_listeners();
+        this.refresh_frpc_logs();
+        this
+    }
 
-        let conn_jp = ServerConnection {
-            id: "c-japan".into(),
-            name: "东京节点".into(),
-            host: "154.36.178.229".into(),
-            ssh_port: 22,
-            ssh_user: "root".into(),
-            frp_port: 7000,
-            vhost_http_port: 8080,
-            gateway_mode: GatewayMode::ExternalGateway,
-            caddy_synced_domains: vec![],
-            tunnel_running: true,
-        };
+    pub fn push_log(&mut self, msg: impl Into<String>) {
+        self.logs.push(msg.into());
+        if self.logs.len() > 300 {
+            let drop_n = self.logs.len() - 300;
+            self.logs.drain(0..drop_n);
+        }
+    }
 
-        let mut proxies = vec![
-            ProxyItem {
-                name: "finder".into(),
-                connection_id: "c-chengdu".into(),
-                connection_name: "成都节点".into(),
-                server_host: "8.137.92.155".into(),
-                proxy_type: ProxyType::Http,
-                local_ip: "127.0.0.1".into(),
-                local_port: 44881,
-                remote_port: None,
-                custom_domains: vec!["finder.theysh.cn".into()],
-                public_address: "https://finder.theysh.cn".into(),
-                health: HealthStatus::Healthy { latency_ms: 26 },
-                caddy_sync: CaddySyncState::NotApplicable,
-            },
-            ProxyItem {
-                name: "jellyfin".into(),
-                connection_id: "c-chengdu".into(),
-                connection_name: "成都节点".into(),
-                server_host: "8.137.92.155".into(),
-                proxy_type: ProxyType::Http,
-                local_ip: "127.0.0.1".into(),
-                local_port: 26296,
-                remote_port: None,
-                custom_domains: vec!["jellyfin.theysh.cn".into()],
-                public_address: "https://jellyfin.theysh.cn".into(),
-                health: HealthStatus::Warning("尚未同步到 Caddy".into()),
-                caddy_sync: CaddySyncState::NotApplicable,
-            },
-            ProxyItem {
-                name: "rdp".into(),
-                connection_id: "c-chengdu".into(),
-                connection_name: "成都节点".into(),
-                server_host: "8.137.92.155".into(),
-                proxy_type: ProxyType::Tcp,
-                local_ip: "127.0.0.1".into(),
-                local_port: 3389,
-                remote_port: Some(13389),
-                custom_domains: vec![],
-                public_address: "8.137.92.155:13389".into(),
-                health: HealthStatus::Healthy { latency_ms: 19 },
-                caddy_sync: CaddySyncState::NotApplicable,
-            },
-            ProxyItem {
-                name: "panel".into(),
-                connection_id: "c-japan".into(),
-                connection_name: "东京节点".into(),
-                server_host: "154.36.178.229".into(),
-                proxy_type: ProxyType::Http,
-                local_ip: "127.0.0.1".into(),
-                local_port: 8090,
-                remote_port: None,
-                custom_domains: vec!["panel.example.com".into()],
-                public_address: "https://panel.example.com".into(),
-                health: HealthStatus::Healthy { latency_ms: 74 },
-                caddy_sync: CaddySyncState::NotApplicable,
-            },
-        ];
+    pub fn set_banner(&mut self, ok: bool, msg: impl Into<String>) {
+        let text = msg.into();
+        self.push_log(format!("[{}] {}", if ok { "OK" } else { "WARN" }, text));
+        self.status_banner = Some((ok, text));
+    }
 
-        let connections = vec![conn_cd, conn_jp];
-        for p in &mut proxies {
-            if let Some(conn) = connections.iter().find(|c| c.id == p.connection_id) {
-                p.caddy_sync = p.compute_caddy_sync(conn);
+    pub fn rebuild_proxy_items(&mut self) {
+        let prev_health: HashMap<(String, String), HealthStatus> = self
+            .proxies
+            .iter()
+            .map(|p| ((p.connection_id.clone(), p.name.clone()), p.health.clone()))
+            .collect();
+
+        let mut items = Vec::new();
+        for conn in &mut self.settings.connections {
+            conn.tunnel_running = self.frpc.is_running(&conn.id);
+            if let Some(list) = self.proxies_by_conn.get(&conn.id) {
+                for cfg in list {
+                    let mut item = to_proxy_item(conn, cfg);
+                    if let Some(h) = prev_health.get(&(conn.id.clone(), cfg.name.clone())) {
+                        item.health = h.clone();
+                    }
+                    items.push(item);
+                }
             }
         }
-
-        Self {
-            connections,
-            proxies,
-            active_conn_filter: None,
-            logs: vec![
-                "[16:10:01] [INFO] FRP-Console v2 (Rust + GPUI) 已启动 · DirectX GPU 渲染就绪".into(),
-                "[16:10:01] [INFO] 已加载 2 条服务器连接（成都节点、东京节点）".into(),
-                "[16:10:02] [WARN] 检测到 jellyfin.theysh.cn 尚未同步到「成都节点」Caddy，可在代理页一键同步".into(),
-            ],
-        }
+        self.proxies = items;
     }
 
     pub fn pending_caddy_proxies(&self) -> Vec<&ProxyItem> {
@@ -166,40 +140,241 @@ impl AppData {
             .collect()
     }
 
-    /// 模拟 Phase 1 的「立即同步到 Caddy」状态闭环（Phase 3 将接入真实 russh 同步）
-    pub fn sync_all_pending_caddy(&mut self) -> usize {
-        let mut synced_count = 0;
-        for conn in &mut self.connections {
-            if conn.gateway_mode != GatewayMode::ManagedCaddy {
-                continue;
-            }
-            for p in &self.proxies {
-                if p.connection_id == conn.id {
-                    for d in &p.custom_domains {
-                        let clean = d.trim().to_ascii_lowercase();
-                        if !clean.is_empty() && !clean.contains('*') && !conn.is_domain_synced(&clean) {
-                            conn.caddy_synced_domains.push(clean);
-                            synced_count += 1;
-                        }
-                    }
+    pub fn add_or_update_connection(
+        &mut self,
+        mut conn: ServerConnection,
+        ssh_password: Option<String>,
+    ) {
+        if conn.id.trim().is_empty() {
+            let idx = self.settings.connections.len() + 1;
+            conn.id = format!("c-{}", idx);
+            conn.admin_port = next_admin_port(&self.settings.connections);
+        }
+        let cid = conn.id.clone();
+        if let Some(existing) = self
+            .settings
+            .connections
+            .iter_mut()
+            .find(|c| c.id == cid)
+        {
+            *existing = conn.clone();
+        } else {
+            self.settings.connections.push(conn.clone());
+        }
+        if let Some(pw) = ssh_password {
+            if !pw.is_empty() {
+                if let Err(e) = save_ssh_secret(&cid, &pw) {
+                    self.set_banner(false, format!("保存 SSH 凭据失败: {}", e));
                 }
             }
         }
-        for p in &mut self.proxies {
-            if let Some(conn) = self.connections.iter().find(|c| c.id == p.connection_id) {
-                let prev_pending = matches!(p.caddy_sync, CaddySyncState::Pending { .. });
-                p.caddy_sync = p.compute_caddy_sync(conn);
-                if prev_pending && p.caddy_sync == CaddySyncState::Synced {
-                    p.health = HealthStatus::Healthy { latency_ms: 31 };
+        let proxies = self.proxies_by_conn.entry(cid.clone()).or_default().clone();
+        if let Err(e) = save_connection_config(&conn, &proxies) {
+            self.set_banner(false, format!("写入 frpc.toml 失败: {}", e));
+            return;
+        }
+        if let Err(e) = save_settings(&self.settings) {
+            self.set_banner(false, format!("保存设置失败: {}", e));
+            return;
+        }
+        if self.selected_log_conn.is_none() {
+            self.selected_log_conn = Some(cid);
+        }
+        self.rebuild_proxy_items();
+        self.set_banner(true, format!("已保存服务器节点「{}」", conn.name));
+    }
+
+    pub fn delete_connection(&mut self, conn_id: &str) {
+        self.frpc.stop(conn_id);
+        self.settings.connections.retain(|c| c.id != conn_id);
+        self.proxies_by_conn.remove(conn_id);
+        if self.active_conn_filter.as_deref() == Some(conn_id) {
+            self.active_conn_filter = None;
+        }
+        let _ = save_settings(&self.settings);
+        self.rebuild_proxy_items();
+        self.set_banner(true, "已删除服务器节点");
+    }
+
+    pub fn save_proxy(&mut self, conn_id: &str, proxy: ProxyConfig, original_name: Option<&str>) {
+        if let Err(e) = proxy.validate() {
+            self.set_banner(false, e.to_string());
+            return;
+        }
+        let Some(conn) = self
+            .settings
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .cloned()
+        else {
+            self.set_banner(false, "目标服务器节点不存在，请先在「服务器」页添加节点");
+            return;
+        };
+
+        let list = self.proxies_by_conn.entry(conn_id.to_string()).or_default();
+        if let Some(old) = original_name {
+            if let Some(pos) = list.iter().position(|p| p.name == old) {
+                list[pos] = proxy.clone();
+            } else {
+                list.push(proxy.clone());
+            }
+        } else if let Some(pos) = list.iter().position(|p| p.name == proxy.name) {
+            list[pos] = proxy.clone();
+        } else {
+            list.push(proxy.clone());
+        }
+
+        if let Err(e) = save_connection_config(&conn, list) {
+            self.set_banner(false, format!("写入 frpc.toml 失败: {}", e));
+            return;
+        }
+
+        let reloaded = if self.settings.auto_reload {
+            self.frpc
+                .reload(&self.settings.frpc_path, &conn)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        self.rebuild_proxy_items();
+        let needs_caddy = conn.gateway_mode == GatewayMode::ManagedCaddy
+            && matches!(proxy.proxy_type, ProxyType::Http | ProxyType::Https)
+            && proxy
+                .custom_domains
+                .iter()
+                .any(|d| !d.contains('*') && !conn.is_domain_synced(d));
+
+        if needs_caddy {
+            self.set_banner(
+                false,
+                format!(
+                    "代理「{}」已保存{}，但域名尚未同步到 Caddy，请点「同步 Caddy」",
+                    proxy.name,
+                    if reloaded { "并热重载" } else { "" }
+                ),
+            );
+        } else {
+            self.set_banner(
+                true,
+                format!(
+                    "代理「{}」已保存{}",
+                    proxy.name,
+                    if reloaded { "并已热重载" } else { "" }
+                ),
+            );
+        }
+    }
+
+    pub fn delete_proxy(&mut self, conn_id: &str, proxy_name: &str) {
+        let Some(conn) = self
+            .settings
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(list) = self.proxies_by_conn.get_mut(conn_id) {
+            list.retain(|p| p.name != proxy_name);
+            let _ = save_connection_config(&conn, list);
+            let _ = self.frpc.reload(&self.settings.frpc_path, &conn);
+        }
+        self.rebuild_proxy_items();
+        self.set_banner(true, format!("已删除代理「{}」", proxy_name));
+    }
+
+    pub fn toggle_tunnel(&mut self, conn_id: &str) {
+        let Some(conn) = self
+            .settings
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.frpc.is_running(conn_id) {
+            self.frpc.stop(conn_id);
+            self.set_banner(true, format!("已停止「{}」隧道", conn.name));
+        } else {
+            let list = self.proxies_by_conn.get(conn_id).cloned().unwrap_or_default();
+            let _ = save_connection_config(&conn, &list);
+            match self.frpc.start(&self.settings.frpc_path, &conn) {
+                Ok(()) => self.set_banner(true, format!("已启动「{}」隧道", conn.name)),
+                Err(e) => self.set_banner(false, format!("启动「{}」失败: {}", conn.name, e)),
+            }
+        }
+        self.rebuild_proxy_items();
+        self.refresh_frpc_logs();
+    }
+
+    pub fn reload_tunnel(&mut self, conn_id: &str) {
+        let Some(conn) = self
+            .settings
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .cloned()
+        else {
+            return;
+        };
+        match self.frpc.reload(&self.settings.frpc_path, &conn) {
+            Ok(true) => self.set_banner(true, format!("「{}」热重载成功", conn.name)),
+            Ok(false) => self.set_banner(false, format!("「{}」隧道未运行，无需重载", conn.name)),
+            Err(e) => self.set_banner(false, format!("热重载失败: {}", e)),
+        }
+    }
+
+    pub fn refresh_listeners(&mut self) {
+        self.listeners = scan_listening_ports();
+    }
+
+    pub fn refresh_frpc_logs(&mut self) {
+        if let Some(ref cid) = self.selected_log_conn {
+            self.frpc_logs = read_frpc_log_tail(cid, 120);
+        } else {
+            self.frpc_logs.clear();
+        }
+    }
+
+    /// 同步一轮三层健康检查（可由界面刷新按钮或后台轮询触发）
+    pub fn run_health_check_now(&mut self) {
+        self.rebuild_proxy_items();
+        let mut rt_maps = HashMap::new();
+        for conn in &self.settings.connections {
+            if conn.tunnel_running {
+                if let Ok(m) = fetch_runtime_status(conn) {
+                    rt_maps.insert(conn.id.clone(), m);
                 }
             }
         }
-        if synced_count > 0 {
-            self.logs.push(format!(
-                "[同步] 已将 {} 个新域名同步到服务器 Caddy 并触发证书自动签发",
-                synced_count
-            ));
+        for item in &mut self.proxies {
+            if let Some(conn) = self
+                .settings
+                .connections
+                .iter()
+                .find(|c| c.id == item.connection_id)
+            {
+                item.health = check_proxy_health(item, conn, rt_maps.get(&conn.id));
+            }
         }
-        synced_count
+    }
+
+    /// 标记指定连接的 Caddy 域名已同步（供 SSH 同步成功后回写持久化）
+    pub fn mark_caddy_synced(&mut self, conn_id: &str, domains: Vec<String>) {
+        if let Some(conn) = self
+            .settings
+            .connections
+            .iter_mut()
+            .find(|c| c.id == conn_id)
+        {
+            conn.gateway_mode = GatewayMode::ManagedCaddy;
+            conn.set_caddy_synced_domains(domains);
+        }
+        let _ = save_settings(&self.settings);
+        self.rebuild_proxy_items();
     }
 }

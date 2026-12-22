@@ -1,4 +1,12 @@
-use frp_core::{CaddySyncState, GatewayMode, HealthStatus, ProxyItem};
+use frp_core::{
+    CaddySyncState, GatewayMode, HealthStatus, ProxyConfig, ProxyItem, ProxyType, ServerConnection,
+    settings::{discover_frpc_binary, read_ssh_secret, save_settings},
+    ssh::{
+        collect_caddy_routes, fetch_remote_logs, inspect_remote_gateway, open_system_ssh_terminal,
+        render_external_gateway_snippet, sync_caddy_over_ssh,
+    },
+    updater::check_for_update,
+};
 use gpui_kit::{
     component::{
         Sizable, Theme, ThemeMode, TitleBar,
@@ -12,6 +20,21 @@ use gpui_kit::{
 use crate::palette::Palette;
 use crate::state::{AppData, NavTab};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveModal {
+    None,
+    ProxyEditor,
+    ServerEditor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogSource {
+    App,
+    Frpc,
+    RemoteFrps,
+    RemoteCaddy,
+}
+
 pub struct FrpConsoleApp {
     tab: NavTab,
     dark_mode: bool,
@@ -19,23 +42,104 @@ pub struct FrpConsoleApp {
     selected_proxy_idx: Option<usize>,
     data: AppData,
     search_input: Entity<InputState>,
+
+    // 弹窗表单状态
+    modal: ActiveModal,
+    // Proxy 编辑器
+    editing_proxy_orig: Option<String>,
+    proxy_conn_id: String,
+    proxy_type: ProxyType,
+    p_name: Entity<InputState>,
+    p_local_ip: Entity<InputState>,
+    p_local_port: Entity<InputState>,
+    p_target: Entity<InputState>, // HTTP/HTTPS 填域名，TCP/UDP 填远端端口
+
+    // Server 编辑器
+    editing_server_id: Option<String>,
+    server_gw_mode: GatewayMode,
+    s_name: Entity<InputState>,
+    s_host: Entity<InputState>,
+    s_ssh_port: Entity<InputState>,
+    s_ssh_user: Entity<InputState>,
+    s_ssh_pass: Entity<InputState>,
+    s_frp_port: Entity<InputState>,
+    s_token: Entity<InputState>,
+    s_vhost_port: Entity<InputState>,
+
+    // 日志源
+    log_source: LogSource,
+    remote_logs: Vec<String>,
+
     _subscriptions: Vec<Subscription>,
 }
 
 impl FrpConsoleApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let data = AppData::load();
+        let dark_mode = data.settings.dark_mode;
+        Theme::change(
+            if dark_mode {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            Some(window),
+            cx,
+        );
+
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索代理名称、域名、端口或服务器…")
+            InputState::new(window, cx).placeholder("搜索代理、域名、本地端口或进程名…")
         });
+        let p_name = cx.new(|cx| InputState::new(window, cx).placeholder("例如: jellyfin / rdp"));
+        let p_local_ip = cx.new(|cx| InputState::new(window, cx).placeholder("127.0.0.1"));
+        let p_local_port = cx.new(|cx| InputState::new(window, cx).placeholder("例如: 8096"));
+        let p_target =
+            cx.new(|cx| InputState::new(window, cx).placeholder("域名（如 app.example.com）或远端端口"));
+
+        let s_name = cx.new(|cx| InputState::new(window, cx).placeholder("例如: 成都节点"));
+        let s_host = cx.new(|cx| InputState::new(window, cx).placeholder("服务器公网 IP 或域名"));
+        let s_ssh_port = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
+        let s_ssh_user = cx.new(|cx| InputState::new(window, cx).placeholder("root"));
+        let s_ssh_pass = cx.new(|cx| InputState::new(window, cx).placeholder("SSH 密码（DPAPI 加密保存，留空不修改）"));
+        let s_frp_port = cx.new(|cx| InputState::new(window, cx).placeholder("7000"));
+        let s_token = cx.new(|cx| InputState::new(window, cx).placeholder("frps auth.token"));
+        let s_vhost_port = cx.new(|cx| InputState::new(window, cx).placeholder("8080"));
+
         let sub = cx.observe(&search_input, |_, _, cx| cx.notify());
+        let first_conn_id = data
+            .settings
+            .connections
+            .first()
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
 
         Self {
             tab: NavTab::Proxies,
-            dark_mode: true,
+            dark_mode,
             show_inspector: true,
-            selected_proxy_idx: Some(1), // 默认选中待同步的 jellyfin，方便直观看到右侧详情抽屉
-            data: AppData::demo(),
+            selected_proxy_idx: if data.proxies.is_empty() { None } else { Some(0) },
+            data,
             search_input,
+            modal: ActiveModal::None,
+            editing_proxy_orig: None,
+            proxy_conn_id: first_conn_id,
+            proxy_type: ProxyType::Http,
+            p_name,
+            p_local_ip,
+            p_local_port,
+            p_target,
+            editing_server_id: None,
+            server_gw_mode: GatewayMode::ManagedCaddy,
+            s_name,
+            s_host,
+            s_ssh_port,
+            s_ssh_user,
+            s_ssh_pass,
+            s_frp_port,
+            s_token,
+            s_vhost_port,
+            log_source: LogSource::App,
+            remote_logs: vec![],
             _subscriptions: vec![sub],
         }
     }
@@ -46,6 +150,8 @@ impl FrpConsoleApp {
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dark_mode = !self.dark_mode;
+        self.data.settings.dark_mode = self.dark_mode;
+        let _ = save_settings(&self.data.settings);
         Theme::change(
             if self.dark_mode {
                 ThemeMode::Dark
@@ -58,7 +164,384 @@ impl FrpConsoleApp {
         cx.notify();
     }
 
-    /// 顶部无边框自定义 TitleBar（Argus 风格：左品牌 + 中全局搜索 + 右快捷控制与原生窗口按钮）
+    fn open_new_proxy_modal(
+        &mut self,
+        preset_name: &str,
+        preset_port: Option<u16>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.settings.connections.is_empty() {
+            self.data
+                .set_banner(false, "请先在「服务器」页添加一个服务器节点，再创建代理");
+            self.tab = NavTab::Server;
+            cx.notify();
+            return;
+        }
+        self.editing_proxy_orig = None;
+        self.proxy_conn_id = self
+            .data
+            .active_conn_filter
+            .clone()
+            .or_else(|| self.data.settings.connections.first().map(|c| c.id.clone()))
+            .unwrap_or_default();
+        self.proxy_type = ProxyType::Http;
+        self.p_name
+            .update(cx, |s, cx| s.set_value(preset_name.to_string(), window, cx));
+        self.p_local_ip
+            .update(cx, |s, cx| s.set_value("127.0.0.1".to_string(), window, cx));
+        self.p_local_port.update(cx, |s, cx| {
+            s.set_value(
+                preset_port.map(|p| p.to_string()).unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.p_target
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.modal = ActiveModal::ProxyEditor;
+        cx.notify();
+    }
+
+    fn open_edit_proxy_modal(
+        &mut self,
+        item: ProxyItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_proxy_orig = Some(item.name.clone());
+        self.proxy_conn_id = item.connection_id.clone();
+        self.proxy_type = item.proxy_type.clone();
+        self.p_name
+            .update(cx, |s, cx| s.set_value(item.name.clone(), window, cx));
+        self.p_local_ip
+            .update(cx, |s, cx| s.set_value(item.local_ip.clone(), window, cx));
+        self.p_local_port
+            .update(cx, |s, cx| s.set_value(item.local_port.to_string(), window, cx));
+        let target_val = match item.proxy_type {
+            ProxyType::Http | ProxyType::Https => item.custom_domains.join(", "),
+            ProxyType::Tcp | ProxyType::Udp => item
+                .remote_port
+                .map(|p| p.to_string())
+                .unwrap_or_default(),
+        };
+        self.p_target
+            .update(cx, |s, cx| s.set_value(target_val, window, cx));
+        self.modal = ActiveModal::ProxyEditor;
+        cx.notify();
+    }
+
+    fn submit_proxy_modal(&mut self, cx: &mut Context<Self>) {
+        let name = self.p_name.read(cx).value().trim().to_string();
+        let local_ip_raw = self.p_local_ip.read(cx).value().trim().to_string();
+        let local_ip = if local_ip_raw.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            local_ip_raw
+        };
+        let local_port: u16 = self.p_local_port.read(cx).value().trim().parse().unwrap_or(0);
+        let target_raw = self.p_target.read(cx).value().trim().to_string();
+
+        let (remote_port, custom_domains) = match self.proxy_type {
+            ProxyType::Tcp | ProxyType::Udp => (target_raw.parse::<u16>().ok(), vec![]),
+            ProxyType::Http | ProxyType::Https => {
+                let doms: Vec<String> = target_raw
+                    .split([',', '，', ' '])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (None, doms)
+            }
+        };
+
+        let cfg = ProxyConfig {
+            name,
+            proxy_type: self.proxy_type.clone(),
+            local_ip,
+            local_port,
+            remote_port,
+            custom_domains,
+            use_compression: true,
+        };
+        let orig = self.editing_proxy_orig.clone();
+        let cid = self.proxy_conn_id.clone();
+        self.data.save_proxy(&cid, cfg, orig.as_deref());
+        self.modal = ActiveModal::None;
+        cx.notify();
+    }
+
+    fn open_server_modal(
+        &mut self,
+        existing: Option<ServerConnection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(c) = existing {
+            self.editing_server_id = Some(c.id.clone());
+            self.server_gw_mode = c.gateway_mode.clone();
+            self.s_name
+                .update(cx, |s, cx| s.set_value(c.name.clone(), window, cx));
+            self.s_host
+                .update(cx, |s, cx| s.set_value(c.host.clone(), window, cx));
+            self.s_ssh_port
+                .update(cx, |s, cx| s.set_value(c.ssh_port.to_string(), window, cx));
+            self.s_ssh_user
+                .update(cx, |s, cx| s.set_value(c.ssh_user.clone(), window, cx));
+            self.s_ssh_pass
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            self.s_frp_port
+                .update(cx, |s, cx| s.set_value(c.frp_port.to_string(), window, cx));
+            self.s_token
+                .update(cx, |s, cx| s.set_value(c.auth_token.clone(), window, cx));
+            self.s_vhost_port
+                .update(cx, |s, cx| s.set_value(c.vhost_http_port.to_string(), window, cx));
+        } else {
+            self.editing_server_id = None;
+            self.server_gw_mode = GatewayMode::ManagedCaddy;
+            self.s_name
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            self.s_host
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            self.s_ssh_port
+                .update(cx, |s, cx| s.set_value("22".to_string(), window, cx));
+            self.s_ssh_user
+                .update(cx, |s, cx| s.set_value("root".to_string(), window, cx));
+            self.s_ssh_pass
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            self.s_frp_port
+                .update(cx, |s, cx| s.set_value("7000".to_string(), window, cx));
+            self.s_token
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            self.s_vhost_port
+                .update(cx, |s, cx| s.set_value("8080".to_string(), window, cx));
+        }
+        self.modal = ActiveModal::ServerEditor;
+        cx.notify();
+    }
+
+    fn submit_server_modal(&mut self, cx: &mut Context<Self>) {
+        let host = self.s_host.read(cx).value().trim().to_string();
+        if host.is_empty() {
+            self.data.set_banner(false, "服务器地址不能为空");
+            cx.notify();
+            return;
+        }
+        let name_raw = self.s_name.read(cx).value().trim().to_string();
+        let name = if name_raw.is_empty() {
+            host.clone()
+        } else {
+            name_raw
+        };
+        let ssh_port: u16 = self.s_ssh_port.read(cx).value().trim().parse().unwrap_or(22);
+        let ssh_user_raw = self.s_ssh_user.read(cx).value().trim().to_string();
+        let ssh_user = if ssh_user_raw.is_empty() {
+            "root".to_string()
+        } else {
+            ssh_user_raw
+        };
+        let ssh_pass = self.s_ssh_pass.read(cx).value().to_string();
+        let frp_port: u16 = self
+            .s_frp_port
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(7000);
+        let auth_token = self.s_token.read(cx).value().trim().to_string();
+        let vhost_http_port: u16 = self
+            .s_vhost_port
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(8080);
+
+        let existing = self.editing_server_id.as_ref().and_then(|id| {
+            self.data
+                .settings
+                .connections
+                .iter()
+                .find(|c| &c.id == id)
+                .cloned()
+        });
+
+        let conn = ServerConnection {
+            id: existing.as_ref().map(|c| c.id.clone()).unwrap_or_default(),
+            name,
+            host,
+            ssh_port,
+            ssh_user,
+            frp_port,
+            auth_token,
+            admin_port: existing.as_ref().map(|c| c.admin_port).unwrap_or(7400),
+            admin_user: existing
+                .as_ref()
+                .map(|c| c.admin_user.clone())
+                .unwrap_or_else(|| "admin".into()),
+            admin_password: existing
+                .as_ref()
+                .map(|c| c.admin_password.clone())
+                .unwrap_or_else(|| "frp-console-v2".into()),
+            vhost_http_port,
+            gateway_mode: self.server_gw_mode.clone(),
+            caddy_synced_domains: existing
+                .as_ref()
+                .map(|c| c.caddy_synced_domains.clone())
+                .unwrap_or_default(),
+            enabled: true,
+            tunnel_running: existing.as_ref().map(|c| c.tunnel_running).unwrap_or(false),
+        };
+
+        self.data.add_or_update_connection(
+            conn,
+            if ssh_pass.is_empty() {
+                None
+            } else {
+                Some(ssh_pass)
+            },
+        );
+        self.modal = ActiveModal::None;
+        cx.notify();
+    }
+
+    fn sync_caddy_for_conn(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        let Some(conn) = self
+            .data
+            .settings
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(password) = read_ssh_secret(&conn.id) else {
+            self.data.set_banner(
+                false,
+                format!("「{}」尚未保存 SSH 密码，请编辑该服务器填入密码后再同步", conn.name),
+            );
+            cx.notify();
+            return;
+        };
+        let routes = collect_caddy_routes(&conn, &self.data.proxies);
+        match sync_caddy_over_ssh(&conn, &password, &routes) {
+            Ok(domains) => {
+                self.data.mark_caddy_synced(&conn.id, domains.clone());
+                self.data.set_banner(
+                    true,
+                    format!(
+                        "已同步 {} 个域名到「{}」Caddy（{}），约 5~10 秒自动出证",
+                        domains.len(),
+                        conn.name,
+                        domains.join("、")
+                    ),
+                );
+            }
+            Err(e) => {
+                self.data
+                    .set_banner(false, format!("同步「{}」Caddy 失败: {}", conn.name, e));
+            }
+        }
+        cx.notify();
+    }
+
+    fn inspect_gateway_for_conn(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        let Some(conn) = self
+            .data
+            .settings
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(password) = read_ssh_secret(&conn.id) else {
+            self.data.set_banner(
+                false,
+                format!("「{}」尚未保存 SSH 密码，请先编辑服务器填入密码", conn.name),
+            );
+            cx.notify();
+            return;
+        };
+        match inspect_remote_gateway(&conn, &password) {
+            Ok(rep) => {
+                if let Some(c) = self
+                    .data
+                    .settings
+                    .connections
+                    .iter_mut()
+                    .find(|x| x.id == conn.id)
+                {
+                    c.gateway_mode = rep.gateway_mode.clone();
+                    if rep.gateway_mode == GatewayMode::ManagedCaddy {
+                        c.set_caddy_synced_domains(rep.caddy_domains.clone());
+                    }
+                }
+                let _ = save_settings(&self.data.settings);
+                self.data.rebuild_proxy_items();
+                self.data.set_banner(
+                    true,
+                    format!(
+                        "「{}」探测完成：frps {} · 网关 {} · 已同步 {} 个 Caddy 域名",
+                        conn.name,
+                        if rep.frps_running { "运行中" } else { "未运行" },
+                        rep.gateway_mode.label(),
+                        rep.caddy_domains.len()
+                    ),
+                );
+            }
+            Err(e) => {
+                self.data
+                    .set_banner(false, format!("探测「{}」失败: {}", conn.name, e));
+            }
+        }
+        cx.notify();
+    }
+
+    fn load_remote_logs(&mut self, unit: &str, cx: &mut Context<Self>) {
+        let cid = self
+            .data
+            .selected_log_conn
+            .clone()
+            .or_else(|| self.data.settings.connections.first().map(|c| c.id.clone()));
+        let Some(cid) = cid else {
+            self.data.set_banner(false, "还没有配置服务器节点");
+            cx.notify();
+            return;
+        };
+        let Some(conn) = self
+            .data
+            .settings
+            .connections
+            .iter()
+            .find(|c| c.id == cid)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(password) = read_ssh_secret(&conn.id) else {
+            self.data.set_banner(false, "该服务器尚未保存 SSH 密码");
+            cx.notify();
+            return;
+        };
+        match fetch_remote_logs(&conn, &password, unit, 80) {
+            Ok(lines) => {
+                self.remote_logs = lines;
+                self.data.set_banner(
+                    true,
+                    format!("已拉取「{}」远端 {} 日志（{} 行）", conn.name, unit, self.remote_logs.len()),
+                );
+            }
+            Err(e) => {
+                self.data.set_banner(false, format!("拉取远端日志失败: {}", e));
+            }
+        }
+        cx.notify();
+    }
+
+    // ---------------- UI 渲染 ----------------
+
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         TitleBar::new()
@@ -73,7 +556,6 @@ impl FrpConsoleApp {
                     .justify_between()
                     .pr_2()
                     .child(
-                        // 左侧品牌标志
                         div()
                             .flex()
                             .items_center()
@@ -101,14 +583,8 @@ impl FrpConsoleApp {
                                     .child("FRP Console"),
                             ),
                     )
+                    .child(div().w(px(360.0)).child(Input::new(&self.search_input).small()))
                     .child(
-                        // 居中搜索框
-                        div()
-                            .w(px(340.0))
-                            .child(Input::new(&self.search_input).small()),
-                    )
-                    .child(
-                        // 右侧主题切换
                         div()
                             .flex()
                             .items_center()
@@ -126,10 +602,11 @@ impl FrpConsoleApp {
             )
     }
 
-    /// 顶部横向导航 Tab 栏（Argus 风格：底边高亮线 + 右侧动作工具组）
     fn render_nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
-        let pending_count = self.data.pending_caddy_proxies().len();
+        let pending_list = self.data.pending_caddy_proxies();
+        let pending_count = pending_list.len();
+        let first_pending_cid = pending_list.first().map(|x| x.connection_id.clone());
 
         div()
             .h(px(40.0))
@@ -171,16 +648,16 @@ impl FrpConsoleApp {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.tab = tab;
+                                if tab == NavTab::Discovery {
+                                    this.data.refresh_listeners();
+                                } else if tab == NavTab::Logs {
+                                    this.data.refresh_frpc_logs();
+                                }
                                 cx.notify();
                             }))
                             .child(tab.title())
                             .when(show_dot, |el| {
-                                el.child(
-                                    div()
-                                        .size(px(6.0))
-                                        .rounded_full()
-                                        .bg(p.amber),
-                                )
+                                el.child(div().size(px(6.0)).rounded_full().bg(p.amber))
                             })
                     })),
             )
@@ -189,27 +666,42 @@ impl FrpConsoleApp {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .when(pending_count > 0, |el| {
+                    .when_some(first_pending_cid, |el, cid| {
                         el.child(
                             Button::new("nav-sync-caddy")
                                 .primary()
                                 .xsmall()
                                 .label(format!("同步 Caddy ({})", pending_count))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.data.sync_all_pending_caddy();
-                                    cx.notify();
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sync_caddy_for_conn(&cid, cx);
                                 })),
                         )
                     })
                     .child(
+                        Button::new("nav-probe")
+                            .ghost()
+                            .xsmall()
+                            .label("三层探测")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.data.run_health_check_now();
+                                this.data.set_banner(true, "已完成三层健康探测");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("nav-add-proxy")
+                            .primary()
+                            .xsmall()
+                            .label("+ 新增代理")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_proxy_modal("", None, window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("toggle-inspector")
                             .ghost()
                             .xsmall()
-                            .label(if self.show_inspector {
-                                "收起详情"
-                            } else {
-                                "展开详情"
-                            })
+                            .label(if self.show_inspector { "收起详情" } else { "展开详情" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_inspector = !this.show_inspector;
                                 cx.notify();
@@ -218,7 +710,6 @@ impl FrpConsoleApp {
             )
     }
 
-    /// Argus 风格顶部指标卡片带（带彩色圆点、大字号等宽指标与底部极细进度/光晕条）
     fn render_metric_strip(&self) -> impl IntoElement {
         let p = self.palette();
         let total = self.data.proxies.len();
@@ -230,11 +721,12 @@ impl FrpConsoleApp {
             .count();
         let online_nodes = self
             .data
+            .settings
             .connections
             .iter()
             .filter(|c| c.tunnel_running)
             .count();
-        let total_nodes = self.data.connections.len();
+        let total_nodes = self.data.settings.connections.len();
         let pending = self.data.pending_caddy_proxies().len();
         let latencies: Vec<u32> = self
             .data
@@ -260,14 +752,14 @@ impl FrpConsoleApp {
                         ratio: f32| {
             div()
                 .flex_1()
-                .p_3p5()
+                .p_3()
                 .rounded_lg()
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_1p5()
                 .child(
                     div()
                         .flex()
@@ -279,12 +771,7 @@ impl FrpConsoleApp {
                                 .items_center()
                                 .gap_1p5()
                                 .child(div().size(px(6.0)).rounded_full().bg(dot_color))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_secondary)
-                                        .child(title),
-                                ),
+                                .child(div().text_xs().text_color(p.text_secondary).child(title)),
                         )
                         .child(div().text_xs().text_color(p.text_muted).child(right_meta)),
                 )
@@ -304,7 +791,6 @@ impl FrpConsoleApp {
                 )
                 .child(div().text_xs().text_color(p.text_muted).child(sub))
                 .child(
-                    // 底部极细趋势指示条
                     div()
                         .h(px(2.5))
                         .w_full()
@@ -314,7 +800,7 @@ impl FrpConsoleApp {
                         .child(
                             div()
                                 .h_full()
-                                .w(relative(ratio.clamp(0.08, 1.0)))
+                                .w(relative(ratio.clamp(0.06, 1.0)))
                                 .bg(dot_color),
                         ),
                 )
@@ -332,37 +818,42 @@ impl FrpConsoleApp {
                 format!("共 {} 条", total),
                 format!("{}", healthy),
                 "正常",
-                format!(
-                    "HTTP {} · TCP {}",
-                    self.data
-                        .proxies
-                        .iter()
-                        .filter(|x| matches!(x.proxy_type, frp_core::ProxyType::Http | frp_core::ProxyType::Https))
-                        .count(),
-                    self.data
-                        .proxies
-                        .iter()
-                        .filter(|x| matches!(x.proxy_type, frp_core::ProxyType::Tcp))
-                        .count()
-                ),
                 if total == 0 {
-                    0.0
+                    "点击右上角「+ 新增代理」开始".into()
                 } else {
-                    healthy as f32 / total as f32
+                    format!(
+                        "HTTP {} · TCP {}",
+                        self.data
+                            .proxies
+                            .iter()
+                            .filter(|x| matches!(x.proxy_type, ProxyType::Http | ProxyType::Https))
+                            .count(),
+                        self.data
+                            .proxies
+                            .iter()
+                            .filter(|x| matches!(x.proxy_type, ProxyType::Tcp | ProxyType::Udp))
+                            .count()
+                    )
                 },
+                if total == 0 { 0.0 } else { healthy as f32 / total as f32 },
             ))
             .child(kpi_card(
                 p.violet,
                 "隧道节点",
-                "多连接并发".into(),
+                "独立 frpc 进程".into(),
                 format!("{}/{}", online_nodes, total_nodes),
-                "在线",
-                self.data
-                    .connections
-                    .iter()
-                    .map(|c| c.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · "),
+                "运行中",
+                if total_nodes == 0 {
+                    "前往「服务器」添加节点".into()
+                } else {
+                    self.data
+                        .settings
+                        .connections
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                },
                 if total_nodes == 0 {
                     0.0
                 } else {
@@ -372,7 +863,7 @@ impl FrpConsoleApp {
             .child(kpi_card(
                 if pending > 0 { p.amber } else { p.emerald },
                 "Caddy 同步",
-                "80/443 HTTPS".into(),
+                "80/443 自动 HTTPS".into(),
                 if pending > 0 {
                     format!("{}", pending)
                 } else {
@@ -380,36 +871,30 @@ impl FrpConsoleApp {
                 },
                 if pending > 0 { "待同步" } else { "全部同步" },
                 if pending > 0 {
-                    "点击顶部或右侧立即同步".into()
+                    "点击「同步 Caddy」写入并自动出证".into()
                 } else {
-                    "自动签发与续期证书".into()
+                    "零侵入外部网关 / 自动托管".into()
                 },
                 if pending > 0 { 0.45 } else { 1.0 },
             ))
             .child(kpi_card(
                 p.emerald,
-                "三层延迟",
-                "自动探测".into(),
-                format!("{}", avg_ms),
+                "平均延迟",
+                format!("{} 个本机端口", self.data.listeners.len()),
+                if avg_ms > 0 {
+                    format!("{}", avg_ms)
+                } else {
+                    "--".into()
+                },
                 "ms",
-                "本机端口 → 隧道 → 公网".into(),
-                0.72,
+                "本机端口 → FRP 隧道 → 公网".into(),
+                if avg_ms > 0 { 0.78 } else { 0.1 },
             ))
     }
 
-    /// 主代理表格（高密度行 + 热度色块状态徽标 + 行选中联动右侧抽屉）
     fn render_proxies_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let query = self.search_input.read(cx).value().trim().to_lowercase();
-        let pending_domains: Vec<String> = self
-            .data
-            .pending_caddy_proxies()
-            .iter()
-            .flat_map(|item| match &item.caddy_sync {
-                CaddySyncState::Pending { missing_domains } => missing_domains.clone(),
-                _ => vec![],
-            })
-            .collect();
 
         let filtered: Vec<(usize, &ProxyItem)> = self
             .data
@@ -448,7 +933,6 @@ impl FrpConsoleApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            // 表格工具条（计数 + 节点筛选芯片）
             .child(
                 div()
                     .px_3p5()
@@ -460,31 +944,10 @@ impl FrpConsoleApp {
                     .justify_between()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child(format!("{} 条代理", filtered.len())),
-                            )
-                            .when(!pending_domains.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(p.amber.opacity(0.14))
-                                        .text_color(p.amber)
-                                        .text_xs()
-                                        .child(format!(
-                                            "待同步 Caddy：{}",
-                                            pending_domains.join("、")
-                                        )),
-                                )
-                            }),
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(format!("{} 条代理", filtered.len())),
                     )
                     .child(
                         div()
@@ -501,21 +964,23 @@ impl FrpConsoleApp {
                                         cx.notify();
                                     })),
                             )
-                            .children(self.data.connections.iter().enumerate().map(|(idx, c)| {
-                                let cid = c.id.clone();
-                                let active = self.data.active_conn_filter.as_deref() == Some(&c.id);
-                                let mut btn = Button::new(("f-conn", idx))
-                                    .xsmall()
-                                    .label(c.name.clone());
-                                btn = if active { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.data.active_conn_filter = Some(cid.clone());
-                                    cx.notify();
-                                }))
-                            })),
+                            .children(self.data.settings.connections.iter().enumerate().map(
+                                |(idx, c)| {
+                                    let cid = c.id.clone();
+                                    let active =
+                                        self.data.active_conn_filter.as_deref() == Some(&c.id);
+                                    let mut btn = Button::new(("f-conn", idx))
+                                        .xsmall()
+                                        .label(c.name.clone());
+                                    btn = if active { btn.primary() } else { btn.ghost() };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.data.active_conn_filter = Some(cid.clone());
+                                        cx.notify();
+                                    }))
+                                },
+                            )),
                     ),
             )
-            // 列头
             .child(
                 div()
                     .px_3p5()
@@ -528,17 +993,24 @@ impl FrpConsoleApp {
                     .text_xs()
                     .text_color(p.text_muted)
                     .child(div().w(px(150.0)).child("名称"))
-                    .child(div().w(px(130.0)).child("节点"))
-                    .child(div().w(px(135.0)).child("本地端口"))
+                    .child(div().w(px(120.0)).child("节点"))
+                    .child(div().w(px(130.0)).child("本地端口"))
                     .child(div().flex_1().child("公网地址"))
                     .child(div().w(px(136.0)).text_right().child("状态")),
             )
-            // 数据行
             .child(
                 div()
                     .flex_1()
                     .flex()
                     .flex_col()
+                    .when(filtered.is_empty(), |el| {
+                        el.items_center().justify_center().gap_2().child(
+                            div()
+                                .text_sm()
+                                .text_color(p.text_muted)
+                                .child("还没有代理映射 · 先到「服务器」添加节点，或点「+ 新增代理」"),
+                        )
+                    })
                     .children(filtered.into_iter().map(|(orig_idx, item)| {
                         let selected = self.selected_proxy_idx == Some(orig_idx);
                         let is_pending = matches!(item.caddy_sync, CaddySyncState::Pending { .. });
@@ -558,7 +1030,7 @@ impl FrpConsoleApp {
                                     (m.clone(), p.rose.opacity(0.16), p.rose)
                                 }
                                 HealthStatus::Unchecked => {
-                                    ("待检测".to_string(), p.elevated, p.text_muted)
+                                    ("待探测".to_string(), p.elevated, p.text_muted)
                                 }
                             }
                         };
@@ -586,12 +1058,7 @@ impl FrpConsoleApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(
-                                        div()
-                                            .size(px(6.0))
-                                            .rounded_full()
-                                            .bg(cell_fg),
-                                    )
+                                    .child(div().size(px(6.0)).rounded_full().bg(cell_fg))
                                     .child(
                                         div()
                                             .text_sm()
@@ -611,13 +1078,13 @@ impl FrpConsoleApp {
                             )
                             .child(
                                 div()
-                                    .w(px(130.0))
+                                    .w(px(120.0))
                                     .text_color(p.text_secondary)
                                     .child(item.connection_name.clone()),
                             )
                             .child(
                                 div()
-                                    .w(px(135.0))
+                                    .w(px(130.0))
                                     .text_color(p.text_secondary)
                                     .child(format!("{}:{}", item.local_ip, item.local_port)),
                             )
@@ -628,26 +1095,621 @@ impl FrpConsoleApp {
                                     .child(item.public_address.clone()),
                             )
                             .child(
-                                div()
-                                    .w(px(136.0))
-                                    .flex()
-                                    .justify_end()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(cell_bg)
-                                            .text_color(cell_fg)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(status_text),
-                                    ),
+                                div().w(px(136.0)).flex().justify_end().child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cell_bg)
+                                        .text_color(cell_fg)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(status_text),
+                                ),
                             )
                     })),
             )
     }
 
-    /// 右侧可折叠详情抽屉（Argus "本机配置" 卡片风格）
+    fn render_discovery_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let list: Vec<_> = self
+            .data
+            .listeners
+            .iter()
+            .filter(|l| {
+                if query.is_empty() {
+                    return true;
+                }
+                format!("{} {} {} {}", l.port, l.process_name, l.bind_addr, l.pid)
+                    .to_lowercase()
+                    .contains(&query)
+            })
+            .take(40)
+            .collect();
+
+        div()
+            .flex_1()
+            .h_full()
+            .rounded_lg()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_3p5()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(format!("本机监听端口（共 {} 个）", self.data.listeners.len())),
+                    )
+                    .child(
+                        Button::new("disc-refresh")
+                            .ghost()
+                            .xsmall()
+                            .label("重新扫描")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.data.refresh_listeners();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3p5()
+                    .py_1p5()
+                    .bg(p.surface_alt)
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(div().w(px(90.0)).child("端口"))
+                    .child(div().w(px(140.0)).child("监听地址"))
+                    .child(div().w(px(90.0)).child("PID"))
+                    .child(div().flex_1().child("进程名"))
+                    .child(div().w(px(110.0)).text_right().child("操作")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .children(list.into_iter().enumerate().map(|(idx, l)| {
+                        let port = l.port;
+                        let pname = l
+                            .process_name
+                            .trim_end_matches(".exe")
+                            .to_ascii_lowercase();
+                        div()
+                            .h(px(36.0))
+                            .px_3p5()
+                            .border_b_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .hover(|h| h.bg(p.hover.opacity(0.5)))
+                            .child(
+                                div()
+                                    .w(px(90.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.cyan)
+                                    .child(format!(":{}", l.port)),
+                            )
+                            .child(div().w(px(140.0)).text_color(p.text_secondary).child(l.bind_addr.clone()))
+                            .child(div().w(px(90.0)).text_color(p.text_muted).child(l.pid.to_string()))
+                            .child(div().flex_1().text_color(p.text).child(l.process_name.clone()))
+                            .child(
+                                div().w(px(110.0)).flex().justify_end().child(
+                                    Button::new(("pub-port", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("一键发布")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_new_proxy_modal(&pname, Some(port), window, cx);
+                                        })),
+                                ),
+                            )
+                    })),
+            )
+    }
+
+    fn render_server_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(format!(
+                                "服务器节点（{} 台）",
+                                self.data.settings.connections.len()
+                            )),
+                    )
+                    .child(
+                        Button::new("add-server")
+                            .primary()
+                            .xsmall()
+                            .label("+ 添加服务器节点")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_server_modal(None, window, cx);
+                            })),
+                    ),
+            )
+            .when(self.data.settings.connections.is_empty(), |el| {
+                el.child(
+                    div()
+                        .p_6()
+                        .rounded_lg()
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border)
+                        .text_sm()
+                        .text_color(p.text_muted)
+                        .child("暂无服务器节点 · 点击右上角「+ 添加服务器节点」配置你的第一台 FRP 服务端"),
+                )
+            })
+            .children(self.data.settings.connections.iter().enumerate().map(|(idx, c)| {
+                let conn_clone = c.clone();
+                let cid = c.id.clone();
+                let cid_reload = c.id.clone();
+                let cid_inspect = c.id.clone();
+                let cid_sync = c.id.clone();
+                let cid_del = c.id.clone();
+                let host = c.host.clone();
+                let ssh_port = c.ssh_port;
+                let ssh_user = c.ssh_user.clone();
+                let vhost_port = c.vhost_http_port;
+                let is_ext = c.gateway_mode == GatewayMode::ExternalGateway;
+                let is_caddy = c.gateway_mode == GatewayMode::ManagedCaddy;
+
+                let (dot, gw_desc) = match c.gateway_mode {
+                    GatewayMode::ManagedCaddy => (
+                        p.emerald,
+                        format!(
+                            "Caddy 自动 HTTPS · 已同步 {} 个域名（{}）",
+                            c.caddy_synced_domains.len(),
+                            if c.caddy_synced_domains.is_empty() {
+                                "暂无".to_string()
+                            } else {
+                                c.caddy_synced_domains.join("、")
+                            }
+                        ),
+                    ),
+                    GatewayMode::ExternalGateway => (
+                        p.cyan,
+                        format!(
+                            "外部网关共存（零侵入）· 上游地址 http://127.0.0.1:{}",
+                            c.vhost_http_port
+                        ),
+                    ),
+                    GatewayMode::None => (p.text_muted, "直连端口模式（不占 80/443）".to_string()),
+                };
+
+                div()
+                    .p_3p5()
+                    .rounded_lg()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .size(px(8.0))
+                                            .rounded_full()
+                                            .bg(if c.tunnel_running { p.emerald } else { dot }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child(c.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(p.elevated)
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .child(c.gateway_mode.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(format!(
+                                                "{}:{} · frps :{}",
+                                                c.host, c.ssh_port, c.frp_port
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child({
+                                        let mut b = Button::new(("srv-toggle", idx))
+                                            .xsmall()
+                                            .label(if c.tunnel_running {
+                                                "停止隧道"
+                                            } else {
+                                                "启动隧道"
+                                            });
+                                        b = if c.tunnel_running {
+                                            b.ghost()
+                                        } else {
+                                            b.primary()
+                                        };
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.data.toggle_tunnel(&cid);
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child(
+                                        Button::new(("srv-reload", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("热重载")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.data.reload_tunnel(&cid_reload);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("srv-inspect", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("探测网关")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.inspect_gateway_for_conn(&cid_inspect, cx);
+                                            })),
+                                    )
+                                    .when(is_caddy, |el| {
+                                        el.child(
+                                            Button::new(("srv-caddy", idx))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("同步 Caddy")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.sync_caddy_for_conn(&cid_sync, cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(is_ext, |el| {
+                                        el.child(
+                                            Button::new(("srv-copy-nginx", idx))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("复制 Nginx 反代片段")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let snippet = render_external_gateway_snippet(
+                                                        "nginx",
+                                                        "your-domain.com",
+                                                        vhost_port,
+                                                    );
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        snippet,
+                                                    ));
+                                                    this.data.set_banner(
+                                                        true,
+                                                        "已复制 Nginx 443 零侵入反代配置片段到剪贴板",
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(("srv-ssh", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("终端 SSH")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(e) = open_system_ssh_terminal(
+                                                    &host, ssh_port, &ssh_user,
+                                                ) {
+                                                    this.data.set_banner(
+                                                        false,
+                                                        format!("唤起系统终端失败: {}", e),
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("srv-edit", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("编辑")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_server_modal(
+                                                    Some(conn_clone.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("srv-del", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("删除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.data.delete_connection(&cid_del);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(p.text_secondary).child(gw_desc))
+            }))
+    }
+
+    fn render_logs_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let lines: &[String] = match self.log_source {
+            LogSource::App => &self.data.logs,
+            LogSource::Frpc => &self.data.frpc_logs,
+            LogSource::RemoteFrps | LogSource::RemoteCaddy => &self.remote_logs,
+        };
+
+        div()
+            .flex_1()
+            .h_full()
+            .rounded_lg()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_3p5()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child({
+                                let mut b = Button::new("log-app").xsmall().label("应用日志");
+                                b = if self.log_source == LogSource::App { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.log_source = LogSource::App;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let mut b = Button::new("log-frpc").xsmall().label("本地 frpc.log");
+                                b = if self.log_source == LogSource::Frpc { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.log_source = LogSource::Frpc;
+                                    this.data.refresh_frpc_logs();
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let mut b = Button::new("log-frps").xsmall().label("远端 frps");
+                                b = if self.log_source == LogSource::RemoteFrps { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.log_source = LogSource::RemoteFrps;
+                                    this.load_remote_logs("frps", cx);
+                                }))
+                            })
+                            .child({
+                                let mut b = Button::new("log-caddy").xsmall().label("远端 Caddy");
+                                b = if self.log_source == LogSource::RemoteCaddy { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.log_source = LogSource::RemoteCaddy;
+                                    this.load_remote_logs("caddy", cx);
+                                }))
+                            }),
+                    )
+                    .child(
+                        Button::new("log-refresh")
+                            .ghost()
+                            .xsmall()
+                            .label("刷新")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                match this.log_source {
+                                    LogSource::Frpc => this.data.refresh_frpc_logs(),
+                                    LogSource::RemoteFrps => this.load_remote_logs("frps", cx),
+                                    LogSource::RemoteCaddy => this.load_remote_logs("caddy", cx),
+                                    LogSource::App => {}
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .p_3p5()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(lines.is_empty(), |el| {
+                        el.child(div().text_xs().text_color(p.text_muted).child("暂无日志输出"))
+                    })
+                    .children(lines.iter().rev().take(60).rev().map(|line| {
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(line.clone())
+                    })),
+            )
+    }
+
+    fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let data_dir = frp_core::settings::data_dir().display().to_string();
+        let frpc_path = if self.data.settings.frpc_path.is_empty() {
+            "未检测到 frpc.exe".to_string()
+        } else {
+            self.data.settings.frpc_path.clone()
+        };
+
+        div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("基础运行环境"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(format!("v2 独立数据目录：{}", data_dir)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .child(format!("frpc 路径：{}", frpc_path)),
+                            )
+                            .child(
+                                Button::new("rediscover-frpc")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("自动探测 frpc.exe")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(found) = discover_frpc_binary() {
+                                            this.data.settings.frpc_path = found.clone();
+                                            let _ = save_settings(&this.data.settings);
+                                            this.data.set_banner(true, format!("已发现 frpc: {}", found));
+                                        } else {
+                                            this.data.set_banner(false, "未找到 frpc.exe，请放入同级 resources/frpc/ 目录");
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("版本更新（雨云国内镜像 + GitHub Releases）"),
+                            )
+                            .child(div().text_xs().text_color(p.text_secondary).child(
+                                if let Some(ref info) = self.data.update_info {
+                                    format!(
+                                        "发现新版本 v{}（来源：{}）",
+                                        info.latest_version, info.source
+                                    )
+                                } else if !self.data.update_checked_msg.is_empty() {
+                                    self.data.update_checked_msg.clone()
+                                } else {
+                                    format!("当前版本：v{}", env!("CARGO_PKG_VERSION"))
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("check-update")
+                            .primary()
+                            .xsmall()
+                            .label("检查更新")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let cur = env!("CARGO_PKG_VERSION");
+                                if let Some(info) = check_for_update(cur) {
+                                    this.data.set_banner(
+                                        true,
+                                        format!("发现新版本 v{}（{}）", info.latest_version, info.source),
+                                    );
+                                    this.data.update_info = Some(info);
+                                } else {
+                                    this.data.update_checked_msg =
+                                        format!("当前已是最新版本（v{}）", cur);
+                                    this.data.set_banner(true, "当前已是最新版本");
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
     fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let selected = self
@@ -665,13 +1727,7 @@ impl FrpConsoleApp {
                 .flex()
                 .items_start()
                 .gap_2p5()
-                .child(
-                    div()
-                        .mt_1()
-                        .size(px(8.0))
-                        .rounded_full()
-                        .bg(dot),
-                )
+                .child(div().mt_1().size(px(8.0)).rounded_full().bg(dot))
                 .child(
                     div()
                         .flex_1()
@@ -691,7 +1747,7 @@ impl FrpConsoleApp {
         };
 
         div()
-            .w(px(296.0))
+            .w(px(300.0))
             .h_full()
             .rounded_lg()
             .bg(p.surface)
@@ -713,33 +1769,41 @@ impl FrpConsoleApp {
                             .text_color(p.text)
                             .child("链路详情"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child("三层实时诊断"),
-                    ),
+                    .child(div().text_xs().text_color(p.text_muted).child("三层实时诊断")),
             )
+            .when(selected.is_none(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("选中左侧代理行可查看三层链路诊断与快捷操作。"),
+                )
+            })
             .when_some(selected, |el, item| {
+                let item_edit = item.clone();
+                let cid_sync = item.connection_id.clone();
+                let cid_del = item.connection_id.clone();
+                let pname_del = item.name.clone();
+                let pub_addr = item.public_address.clone();
                 let is_pending = matches!(item.caddy_sync, CaddySyncState::Pending { .. });
                 let (pub_dot, pub_val, pub_sub) = if is_pending {
                     (
                         p.amber,
                         "尚未同步到 Caddy".to_string(),
-                        "本地隧道已通，但 443 未写入域名配置".to_string(),
+                        "本地隧道已配置，但 443 尚未写入该域名".to_string(),
                     )
                 } else {
                     match &item.health {
                         HealthStatus::Healthy { latency_ms } => (
                             p.emerald,
-                            format!("公网 HTTPS 正常（{} ms）", latency_ms),
+                            format!("公网连通（{} ms）", latency_ms),
                             item.public_address.clone(),
                         ),
                         HealthStatus::Warning(w) => (p.amber, w.clone(), item.public_address.clone()),
                         HealthStatus::Unhealthy(e) => (p.rose, e.clone(), item.public_address.clone()),
                         HealthStatus::Unchecked => (
                             p.text_muted,
-                            "等待首次探测".to_string(),
+                            "点击顶部「三层探测」检测".to_string(),
                             item.public_address.clone(),
                         ),
                     }
@@ -771,151 +1835,378 @@ impl FrpConsoleApp {
                                         .small()
                                         .w_full()
                                         .label("立即同步到服务器 Caddy")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.data.sync_all_pending_caddy();
-                                            cx.notify();
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.sync_caddy_for_conn(&cid_sync, cx);
                                         })),
                                 ),
                             )
-                        }),
+                        })
+                        .child(
+                            div()
+                                .pt_1()
+                                .flex()
+                                .gap_1p5()
+                                .when(!pub_addr.is_empty(), |row| {
+                                    row.child(
+                                        Button::new("insp-copy")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("复制地址")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    pub_addr.clone(),
+                                                ));
+                                                this.data.set_banner(true, "已复制公网地址");
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("insp-edit")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("编辑")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_edit_proxy_modal(
+                                                item_edit.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("insp-del")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("删除")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.data.delete_proxy(&cid_del, &pname_del);
+                                            this.selected_proxy_idx = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
                 )
             })
     }
 
-    fn render_server_view(&self) -> impl IntoElement {
+    fn render_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette();
-        div()
-            .flex_1()
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .children(self.data.connections.iter().enumerate().map(|(idx, c)| {
-                let (dot, gw_desc) = match c.gateway_mode {
-                    GatewayMode::ManagedCaddy => (
-                        p.emerald,
-                        format!(
-                            "Caddy 自动 HTTPS · 已同步域名：{}",
-                            if c.caddy_synced_domains.is_empty() {
-                                "暂无".to_string()
-                            } else {
-                                c.caddy_synced_domains.join("、")
-                            }
-                        ),
-                    ),
-                    GatewayMode::ExternalGateway => (
-                        p.cyan,
-                        format!(
-                            "外部网关共存（零侵入）· 1Panel / 宝塔 / nginx 上游填 http://127.0.0.1:{}",
-                            c.vhost_http_port
-                        ),
-                    ),
-                    GatewayMode::None => (p.text_muted, "直连端口模式（不占 80/443）".to_string()),
-                };
-
+        match self.modal {
+            ActiveModal::None => None,
+            ActiveModal::ProxyEditor => {
+                let is_domain = matches!(self.proxy_type, ProxyType::Http | ProxyType::Https);
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(hsla(0.0, 0.0, 0.0, 0.55))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(460.0))
+                                .p_5()
+                                .rounded_xl()
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border)
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(if self.editing_proxy_orig.is_some() {
+                                            "编辑代理映射"
+                                        } else {
+                                            "新增代理映射"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .children([
+                                            ProxyType::Http,
+                                            ProxyType::Https,
+                                            ProxyType::Tcp,
+                                            ProxyType::Udp,
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, pt)| {
+                                            let active = self.proxy_type == pt;
+                                            let pt_c = pt.clone();
+                                            let mut b = Button::new(("pt-btn", i))
+                                                .xsmall()
+                                                .label(pt.badge_text());
+                                            b = if active { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.proxy_type = pt_c.clone();
+                                                cx.notify();
+                                            }))
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(p.text_muted).child("代理名称"))
+                                        .child(Input::new(&self.p_name).small()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(div().text_xs().text_color(p.text_muted).child("本地 IP"))
+                                                .child(Input::new(&self.p_local_ip).small()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(140.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(div().text_xs().text_color(p.text_muted).child("本地端口"))
+                                                .child(Input::new(&self.p_local_port).small()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(p.text_muted).child(
+                                            if is_domain {
+                                                "绑定域名（多个用逗号分隔）"
+                                            } else {
+                                                "公网远端端口"
+                                            },
+                                        ))
+                                        .child(Input::new(&self.p_target).small()),
+                                )
+                                .child(
+                                    div()
+                                        .pt_2()
+                                        .flex()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("pm-cancel")
+                                                .ghost()
+                                                .small()
+                                                .label("取消")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.modal = ActiveModal::None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("pm-save")
+                                                .primary()
+                                                .small()
+                                                .label("保存代理")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.submit_proxy_modal(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            ActiveModal::ServerEditor => Some(
                 div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border)
+                    .absolute()
+                    .inset_0()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.55))
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .justify_center()
                     .child(
                         div()
+                            .w(px(500.0))
+                            .p_5()
+                            .rounded_xl()
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(if self.editing_server_id.is_some() {
+                                        "编辑服务器节点"
+                                    } else {
+                                        "添加服务器节点"
+                                    }),
+                            )
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
                                     .gap_2()
-                                    .child(div().size(px(8.0)).rounded_full().bg(dot))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .child(c.name.clone()),
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(p.text_muted).child("节点名称"))
+                                            .child(Input::new(&self.s_name).small()),
                                     )
                                     .child(
                                         div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(p.elevated)
-                                            .text_xs()
-                                            .text_color(p.text_secondary)
-                                            .child(c.gateway_mode.label()),
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(p.text_muted).child("服务器地址"))
+                                            .child(Input::new(&self.s_host).small()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(format!(
-                                        "{}:{} (SSH {}) · frps :{}",
-                                        c.host, c.ssh_port, c.ssh_user, c.frp_port
-                                    )),
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(90.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(p.text_muted).child("SSH 端口"))
+                                            .child(Input::new(&self.s_ssh_port).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(p.text_muted).child("SSH 用户"))
+                                            .child(Input::new(&self.s_ssh_user).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(p.text_muted).child("SSH 密码（DPAPI 加密）"))
+                                            .child(Input::new(&self.s_ssh_pass).small()),
+                                    ),
                             )
-                            .child(div().text_xs().text_color(p.text_secondary).child(gw_desc)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(100.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(p.text_muted).child("FRP 端口"))
+                                            .child(Input::new(&self.s_frp_port).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(p.text_muted).child("vhostHTTP"))
+                                            .child(Input::new(&self.s_vhost_port).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(p.text_muted).child("frps Token"))
+                                            .child(Input::new(&self.s_token).small()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(p.text_muted).child("80/443 网关策略"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_1p5()
+                                            .children([
+                                                GatewayMode::ManagedCaddy,
+                                                GatewayMode::ExternalGateway,
+                                                GatewayMode::None,
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, gm)| {
+                                                let active = self.server_gw_mode == gm;
+                                                let gm_c = gm.clone();
+                                                let mut b = Button::new(("gm-btn", i))
+                                                    .xsmall()
+                                                    .label(gm.label());
+                                                b = if active { b.primary() } else { b.ghost() };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.server_gw_mode = gm_c.clone();
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pt_2()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("sm-cancel")
+                                            .ghost()
+                                            .small()
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.modal = ActiveModal::None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sm-save")
+                                            .primary()
+                                            .small()
+                                            .label("保存节点")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.submit_server_modal(cx);
+                                            })),
+                                    ),
+                            ),
                     )
-                    .child(
-                        Button::new(("srv-ssh", idx))
-                            .ghost()
-                            .small()
-                            .label("在系统终端打开 SSH"),
-                    )
-            }))
+                    .into_any_element(),
+            ),
+        }
     }
 
-    fn render_logs_view(&self) -> impl IntoElement {
-        let p = self.palette();
-        div()
-            .flex_1()
-            .h_full()
-            .p_3p5()
-            .rounded_lg()
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .children(self.data.logs.iter().map(|line| {
-                div()
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .child(line.clone())
-            }))
-    }
-
-    fn render_placeholder(&self, title: &'static str, desc: &'static str) -> impl IntoElement {
-        let p = self.palette();
-        div()
-            .flex_1()
-            .h_full()
-            .p_5()
-            .rounded_lg()
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(title),
-            )
-            .child(div().text_xs().text_color(p.text_secondary).child(desc))
-    }
-
-    /// 底部 Argus 风格状态栏
     fn render_status_bar(&self) -> impl IntoElement {
         let p = self.palette();
         div()
@@ -934,8 +2225,8 @@ impl FrpConsoleApp {
                     .flex()
                     .items_center()
                     .gap_4()
-                    .child("v2.0.0-alpha.1")
-                    .child(format!("连接 {}", self.data.connections.len()))
+                    .child(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .child(format!("节点 {}", self.data.settings.connections.len()))
                     .child(format!("代理 {}", self.data.proxies.len()))
                     .child("DirectX 11 GPU"),
             )
@@ -943,15 +2234,9 @@ impl FrpConsoleApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().size(px(6.0)).rounded_full().bg(p.emerald))
-                            .child("每 3 秒自动探测"),
-                    ),
+                    .gap_1p5()
+                    .child(div().size(px(6.0)).rounded_full().bg(p.emerald))
+                    .child("Rust 原生引擎就绪"),
             )
     }
 }
@@ -959,25 +2244,18 @@ impl FrpConsoleApp {
 impl Render for FrpConsoleApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
+        let banner = self.data.status_banner.clone();
+
         let main_body = match self.tab {
             NavTab::Overview | NavTab::Proxies => self.render_proxies_table(cx).into_any_element(),
-            NavTab::Discovery => self
-                .render_placeholder(
-                    "本机服务发现（即将接入）",
-                    "自动扫描 Windows 本机监听端口（进程名、PID、监听地址），一键创建 FRP 代理。",
-                )
-                .into_any_element(),
-            NavTab::Server => self.render_server_view().into_any_element(),
-            NavTab::Logs => self.render_logs_view().into_any_element(),
-            NavTab::Settings => self
-                .render_placeholder(
-                    "系统设置（即将接入）",
-                    "包含数据目录管理、Windows 开机自启、DPAPI 凭据加密、雨云对象存储 + GitHub Releases 自动更新。",
-                )
-                .into_any_element(),
+            NavTab::Discovery => self.render_discovery_view(cx).into_any_element(),
+            NavTab::Server => self.render_server_view(cx).into_any_element(),
+            NavTab::Logs => self.render_logs_view(cx).into_any_element(),
+            NavTab::Settings => self.render_settings_view(cx).into_any_element(),
         };
 
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -985,6 +2263,36 @@ impl Render for FrpConsoleApp {
             .text_color(p.text)
             .child(self.render_title_bar(cx))
             .child(self.render_nav_bar(cx))
+            .when_some(banner, |el, (ok, msg)| {
+                let accent = if ok { p.emerald } else { p.amber };
+                el.child(
+                    div()
+                        .mx_4()
+                        .mt_2()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(accent.opacity(0.14))
+                        .border_1()
+                        .border_color(accent.opacity(0.35))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(accent)
+                        .child(msg)
+                        .child(
+                            Button::new("dismiss-banner")
+                                .ghost()
+                                .xsmall()
+                                .label("关闭")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.data.status_banner = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(self.render_metric_strip())
             .child(
                 div()
@@ -999,5 +2307,6 @@ impl Render for FrpConsoleApp {
                     .when(self.show_inspector, |el| el.child(self.render_inspector(cx))),
             )
             .child(self.render_status_bar())
+            .children(self.render_modal(cx))
     }
 }
