@@ -450,10 +450,11 @@ impl FrpConsoleApp {
                     .when(self.show_activity_feed, |box_el| {
                         box_el.child(
                             div()
-                                .h(px(96.0))
+                                .id("act-scroll")
+                                .h(px(88.0))
                                 .px_3p5()
-                                .py_2()
-                                .overflow_hidden()
+                                .py_1p5()
+                                .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -467,6 +468,9 @@ impl FrpConsoleApp {
                                     };
                                     div()
                                         .w_full()
+                                        .h(px(18.0))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .overflow_hidden()
                                         .text_xs()
                                         .text_color(tone)
@@ -581,13 +585,13 @@ impl FrpConsoleApp {
                     .items_center()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child(div().w(px(140.0)).child("名称"))
-                    .child(div().w(px(96.0)).child("节点"))
-                    .child(div().w(px(116.0)).child("本地端口"))
+                    .child(div().w(px(124.0)).child("名称"))
+                    .child(div().w(px(76.0)).child("节点"))
+                    .child(div().w(px(108.0)).child("本地端口"))
                     .child(div().flex_1().min_w_0().child("公网地址"))
-                    .child(div().w(px(52.0)).text_right().child("连接"))
-                    .child(div().w(px(102.0)).text_right().child("状态"))
-                    .child(div().w(px(112.0)).text_right().child("快捷操作")),
+                    .child(div().w(px(40.0)).text_right().child("连接"))
+                    .child(div().w(px(88.0)).pr_2().text_right().child("状态"))
+                    .child(div().w(px(108.0)).text_right().child("快捷操作")),
             )
             .child(
                 div()
@@ -649,11 +653,12 @@ impl FrpConsoleApp {
                             }))
                             .child(
                                 div()
-                                    .w(px(140.0))
+                                    .w(px(124.0))
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(cell_fg))
                                     .child(
                                         div()
@@ -674,14 +679,16 @@ impl FrpConsoleApp {
                             )
                             .child(
                                 div()
-                                    .w(px(96.0))
+                                    .w(px(76.0))
                                     .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_color(p.text_secondary)
                                     .child(item.connection_name.clone()),
                             )
                             .child(
                                 div()
-                                    .w(px(116.0))
+                                    .w(px(108.0))
+                                    .whitespace_nowrap()
                                     .text_color(p.text_secondary)
                                     .child(format!("{}:{}", item.local_ip, item.local_port)),
                             )
@@ -690,6 +697,7 @@ impl FrpConsoleApp {
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_color(p.cyan)
                                     .child(item.public_address.clone()),
                             )
@@ -701,7 +709,7 @@ impl FrpConsoleApp {
                                     .copied()
                                     .unwrap_or(0);
                                 div()
-                                    .w(px(52.0))
+                                    .w(px(40.0))
                                     .flex_shrink_0()
                                     .text_right()
                                     .font_weight(if conns > 0 {
@@ -722,7 +730,8 @@ impl FrpConsoleApp {
                                     .is_some_and(|c| c.tunnel_running);
                                 let cid_start = item.connection_id.clone();
                                 div()
-                                    .w(px(102.0))
+                                    .w(px(88.0))
+                                    .pr_2()
                                     .flex_shrink_0()
                                     .flex()
                                     .justify_end()
@@ -837,16 +846,16 @@ impl FrpConsoleApp {
         let detail_row = |dot: Hsla, label: &'static str, value: String, sub: String| {
             div()
                 .w_full()
-                .p_3()
+                .p_2p5()
                 .rounded_md()
                 .bg(p.surface_alt)
                 .border_1()
                 .border_color(p.border_subtle)
                 .flex()
                 .items_start()
-                .gap_2p5()
+                .gap_2()
                 .overflow_hidden()
-                .child(div().mt_1().size(px(8.0)).flex_shrink_0().rounded_full().bg(dot))
+                .child(div().mt_1().size(px(7.0)).flex_shrink_0().rounded_full().bg(dot))
                 .child(
                     // min_w_0 + overflow_hidden 确保长英文报错自动换行，绝不冲出卡片边界！
                     div()
@@ -855,7 +864,7 @@ impl FrpConsoleApp {
                         .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap_0p5()
                         .child(div().text_xs().text_color(p.text_muted).child(label))
                         .child(
                             div()
@@ -876,20 +885,21 @@ impl FrpConsoleApp {
         };
 
         div()
-            .w(px(312.0))
+            .w(px(284.0))
             .flex_shrink_0()
             .h_full()
             .rounded_lg()
             .bg(p.surface)
             .border_1()
             .border_color(p.border)
-            .p_3p5()
+            .p_3()
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2p5()
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -900,7 +910,20 @@ impl FrpConsoleApp {
                             .text_color(p.text)
                             .child("链路详情"),
                     )
-                    .child(div().text_xs().text_color(p.text_muted).child("三层实时诊断")),
+                    .child(
+                        self.subtle_btn(
+                            "insp-probe-now",
+                            if self.busy_task.is_some() {
+                                "探测中…"
+                            } else {
+                                "三层探测"
+                            },
+                        )
+                        .py_0p5()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_health_check_async(cx);
+                        })),
+                    ),
             )
             .when(selected.is_none(), |el| {
                 el.child(
@@ -972,6 +995,10 @@ impl FrpConsoleApp {
 
                 el.child(
                     div()
+                        .id("insp-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -1043,60 +1070,61 @@ impl FrpConsoleApp {
                                         }),
                                     )),
                             )
-                        })
-                        .child(
-                            div()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(p.border_subtle)
-                                .flex()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .when(can_open, |row| {
-                                    row.child(
-                                        self.subtle_btn(
-                                            "insp-open",
-                                            if is_tcp_http_open {
-                                                "浏览器打开 (HTTP)"
-                                            } else {
-                                                "浏览器打开"
-                                            },
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(e) = open_url_in_browser(&open_addr) {
-                                                this.data.set_banner(
-                                                    false,
-                                                    format!("打开失败: {}", e),
-                                                );
-                                                cx.notify();
-                                            }
-                                        })),
-                                    )
-                                })
-                                .when(!pub_addr.is_empty(), |row| {
-                                    row.child(self.subtle_btn("insp-copy", "复制地址").on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                pub_addr.clone(),
-                                            ));
-                                            this.data.set_banner(true, "已复制公网地址");
-                                            cx.notify();
-                                        }),
-                                    ))
-                                })
-                                .child(self.ghost_btn("insp-edit", "编辑").on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.open_edit_proxy_modal(item_edit.clone(), window, cx);
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .when(can_open, |row| {
+                            row.child(
+                                self.subtle_btn(
+                                    "insp-open",
+                                    if is_tcp_http_open {
+                                        "浏览器打开 (HTTP)"
+                                    } else {
+                                        "浏览器打开"
                                     },
-                                )))
-                                .child(self.danger_btn("insp-del", "删除").on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.data.delete_proxy(&cid_del, &pname_del);
-                                        this.selected_proxy_idx = None;
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(e) = open_url_in_browser(&open_addr) {
+                                        this.data.set_banner(
+                                            false,
+                                            format!("打开失败: {}", e),
+                                        );
                                         cx.notify();
-                                    },
-                                ))),
-                        ),
+                                    }
+                                })),
+                            )
+                        })
+                        .when(!pub_addr.is_empty(), |row| {
+                            row.child(self.subtle_btn("insp-copy", "复制地址").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        pub_addr.clone(),
+                                    ));
+                                    this.data.set_banner(true, "已复制公网地址");
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .child(self.ghost_btn("insp-edit", "编辑").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.open_edit_proxy_modal(item_edit.clone(), window, cx);
+                            },
+                        )))
+                        .child(self.danger_btn("insp-del", "删除").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.data.delete_proxy(&cid_del, &pname_del);
+                                this.selected_proxy_idx = None;
+                                cx.notify();
+                            },
+                        ))),
                 )
             })
     }

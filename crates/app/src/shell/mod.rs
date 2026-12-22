@@ -240,7 +240,8 @@ impl FrpConsoleApp {
                 let snapshot = this
                     .update(cx, |this, cx| {
                         this.data.sample_traffic();
-                        if this.data.check_tunnels_and_reconnect() {
+                        let expired = this.data.expire_banner_if_needed();
+                        if this.data.check_tunnels_and_reconnect() || expired {
                             cx.notify();
                         }
                         if this.data.proxies.is_empty() {
@@ -565,12 +566,7 @@ impl FrpConsoleApp {
                         )
                     })
                     .when(is_proxy_tab, |el| {
-                        el.child(self.ghost_btn("nav-probe", "三层探测").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.trigger_health_check_async(cx);
-                            }),
-                        ))
-                        .child(self.accent_btn("nav-add-proxy", "+ 新增代理").on_click(
+                        el.child(self.accent_btn("nav-add-proxy", "+ 新增代理").on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.open_new_proxy_modal("", None, window, cx);
                             }),

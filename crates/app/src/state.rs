@@ -51,6 +51,7 @@ pub struct AppData {
     pub frpc_logs: Vec<String>,
     pub selected_log_conn: Option<String>,
     pub status_banner: Option<(bool, String)>,
+    pub banner_set_at: Option<Instant>,
     pub update_info: Option<UpdateInfo>,
     pub update_checked_msg: String,
     pub server_reports: HashMap<String, RemoteGatewayReport>,
@@ -98,6 +99,7 @@ impl AppData {
             frpc_logs: vec![],
             selected_log_conn,
             status_banner: None,
+            banner_set_at: None,
             update_info: None,
             update_checked_msg: String::new(),
             server_reports: HashMap::new(),
@@ -325,6 +327,20 @@ impl AppData {
         let text = msg.into();
         self.push_log(format!("[{}] {}", if ok { "OK" } else { "WARN" }, text));
         self.status_banner = Some((ok, text));
+        self.banner_set_at = Some(Instant::now());
+    }
+
+    /// 自动收起已展示足够时间的底部 Toast（成功提示 4 秒、告警提示 10 秒），避免长期遮挡底部动态区
+    pub fn expire_banner_if_needed(&mut self) -> bool {
+        if let (Some((ok, _)), Some(at)) = (&self.status_banner, self.banner_set_at) {
+            let ttl_secs = if *ok { 4 } else { 10 };
+            if at.elapsed().as_secs() >= ttl_secs {
+                self.status_banner = None;
+                self.banner_set_at = None;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn rebuild_proxy_items(&mut self) {
