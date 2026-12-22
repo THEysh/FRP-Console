@@ -1,0 +1,499 @@
+use super::*;
+
+impl FrpConsoleApp {
+    pub(super) fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let data_path = data_dir();
+        let data_path_str = data_path.display().to_string();
+        let frpc_path_str = if self.data.settings.frpc_path.is_empty() {
+            "未检测到 frpc.exe".to_string()
+        } else {
+            self.data.settings.frpc_path.clone()
+        };
+        let frpc_dir = PathBuf::from(&self.data.settings.frpc_path)
+            .parent()
+            .map(|d| d.to_path_buf());
+        let update_snap = self.data.update_info.clone();
+        let cur_secs = self.data.settings.poll_interval_secs;
+
+        let bento_card = |accent: Hsla, title: &'static str, subtitle: &'static str, body: AnyElement| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .rounded_lg()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().size(px(7.0)).rounded_full().bg(accent))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(title),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(subtitle)),
+                )
+                .child(body)
+        };
+
+        let row_item = |title: &'static str, desc: String, right: AnyElement| {
+            div()
+                .py_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(title),
+                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(desc)),
+                )
+                .child(div().flex_shrink_0().child(right))
+        };
+
+        // 1. 外观与系统卡片
+        let card_general = bento_card(
+            p.cyan,
+            "外观与系统",
+            "主题 · 自启 · 托盘",
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(row_item(
+                    "界面主题",
+                    "Argus 深炭黑护眼配色 / 极简浅色".into(),
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child({
+                            let b = if self.dark_mode {
+                                self.accent_btn("set-dark", "深色")
+                            } else {
+                                self.subtle_btn("set-dark", "深色")
+                            };
+                            b.on_click(cx.listener(|this, _, window, cx| {
+                                this.set_dark_mode(true, window, cx);
+                            }))
+                        })
+                        .child({
+                            let b = if !self.dark_mode {
+                                self.accent_btn("set-light", "浅色")
+                            } else {
+                                self.subtle_btn("set-light", "浅色")
+                            };
+                            b.on_click(cx.listener(|this, _, window, cx| {
+                                this.set_dark_mode(false, window, cx);
+                            }))
+                        })
+                        .into_any_element(),
+                ))
+                .child(row_item(
+                    "Windows 开机自启",
+                    "写入 HKCU\\...\\Run，无需管理员权限".into(),
+                    self.toggle_switch("sw-autostart", self.launch_at_login)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let next = !this.launch_at_login;
+                            match set_launch_at_login(next) {
+                                Ok(()) => {
+                                    this.launch_at_login = next;
+                                    this.data.settings.launch_at_login = next;
+                                    let _ = save_settings(&this.data.settings);
+                                    this.data.set_banner(
+                                        true,
+                                        if next {
+                                            "已开启 Windows 开机自启"
+                                        } else {
+                                            "已关闭 Windows 开机自启"
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    this.data.set_banner(false, format!("设置失败: {}", e));
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ))
+                .child(row_item(
+                    "关闭窗口最小化到托盘",
+                    "点 X 后隐藏至系统托盘继续后台穿透，右键托盘彻底退出".into(),
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(p.emerald.opacity(0.14))
+                        .text_xs()
+                        .text_color(p.emerald)
+                        .child("已启用")
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+        );
+
+        // 2. 隧道与健康探测卡片
+        let card_tunnel = bento_card(
+            p.violet,
+            "隧道与健康探测",
+            "热重载 · 自动重连 · 频率",
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(row_item(
+                    "保存代理自动热重载",
+                    "通过 frpc Admin API 无缝生效，未启动节点自动拉起".into(),
+                    self.toggle_switch("sw-autoreload", self.data.settings.auto_reload)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.data.settings.auto_reload = !this.data.settings.auto_reload;
+                            let _ = save_settings(&this.data.settings);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ))
+                .child(row_item(
+                    "启动自动拉起 & 断线重连",
+                    "应用启动自动连上已启用节点，异常退出自动重连".into(),
+                    self.toggle_switch("sw-autoreconn", self.data.settings.auto_reconnect)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.data.settings.auto_reconnect =
+                                !this.data.settings.auto_reconnect;
+                            let _ = save_settings(&this.data.settings);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ))
+                .child(row_item(
+                    "三层探测间隔",
+                    "后台全异步探测本地端口、隧道与公网 DNS/TLS".into(),
+                    div()
+                        .flex()
+                        .gap_1()
+                        .children([3u64, 5, 10, 30].into_iter().map(|sec| {
+                            let active = cur_secs == sec;
+                            let b = if active {
+                                self.accent_btn(("poll-sec", sec as usize), format!("{}s", sec))
+                            } else {
+                                self.subtle_btn(("poll-sec", sec as usize), format!("{}s", sec))
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.data.settings.poll_interval_secs = sec;
+                                let _ = save_settings(&this.data.settings);
+                                this.data
+                                    .set_banner(true, format!("后台探测间隔已调整为 {} 秒", sec));
+                                cx.notify();
+                            }))
+                        }))
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+        );
+
+        // 3. 运行环境与路径卡片
+        let card_paths = bento_card(
+            p.emerald,
+            "运行环境与数据路径",
+            "独立配置 · DPAPI 加密",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(p.surface_alt)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child("frpc 可执行文件"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .when_some(frpc_dir, |row, dir| {
+                                            row.child(self.subtle_btn("open-frpc-dir", "打开目录").on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Err(e) = open_dir_in_explorer(&dir) {
+                                                        this.data.set_banner(false, format!("打开失败: {}", e));
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ))
+                                        })
+                                        .child(self.accent_btn("rediscover-frpc", "自动探测").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(found) = discover_frpc_binary() {
+                                                    this.data.settings.frpc_path = found.clone();
+                                                    let _ = save_settings(&this.data.settings);
+                                                    this.data.set_banner(true, format!("已发现 frpc: {}", found));
+                                                } else {
+                                                    this.data.set_banner(
+                                                        false,
+                                                        "未找到 frpc.exe，请放入 resources/frpc/ 目录",
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .overflow_hidden()
+                                .child(frpc_path_str),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(p.surface_alt)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child("v2 独立数据目录"),
+                                )
+                                .child(self.subtle_btn("open-data-dir", "打开目录").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Err(e) = open_dir_in_explorer(&data_path) {
+                                            this.data.set_banner(false, format!("打开失败: {}", e));
+                                            cx.notify();
+                                        }
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .overflow_hidden()
+                                .child(data_path_str),
+                        ),
+                )
+                .into_any_element(),
+        );
+
+        // 4. 关于与版本更新卡片
+        let card_about = bento_card(
+            p.amber,
+            "关于与版本更新",
+            "雨云镜像 + GitHub Releases",
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .size(px(40.0))
+                                        .rounded_lg()
+                                        .bg(rgb(0x0d6efd))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .child(">_"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.text)
+                                                .child(format!(
+                                                    "FRP Console v{}",
+                                                    env!("CARGO_PKG_VERSION")
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child("Rust · GPUI DirectX 11 · 原生托盘 · Job Object"),
+                                        ),
+                                ),
+                        )
+                        .child(self.subtle_btn("open-gh", "GitHub").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Err(e) =
+                                    open_url_in_browser("https://github.com/THEysh/FRP-Console")
+                                {
+                                    this.data.set_banner(false, format!("打开失败: {}", e));
+                                    cx.notify();
+                                }
+                            },
+                        ))),
+                )
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(p.surface_alt)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(if let Some(ref info) = self.data.update_info {
+                                    format!(
+                                        "发现新版本 v{}（来源：{}）",
+                                        info.latest_version, info.source
+                                    )
+                                } else if !self.data.update_checked_msg.is_empty() {
+                                    self.data.update_checked_msg.clone()
+                                } else {
+                                    "优先通过雨云国内镜像检测，失败自动降级 GitHub Releases".into()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1p5()
+                                .when_some(update_snap, |row, info| {
+                                    let dl = info.download_url.clone();
+                                    let ver = info.latest_version.clone();
+                                    let page = info.page_url.clone();
+                                    row.child(self.subtle_btn("open-dl-page", "发布页").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Err(e) = open_url_in_browser(&page) {
+                                                this.data
+                                                    .set_banner(false, format!("打开失败: {}", e));
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
+                                    .child(self.accent_btn("auto-install-upd", "一键下载安装").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.download_and_install_update_async(
+                                                dl.clone(),
+                                                ver.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                })
+                                .child(self.subtle_btn("check-update", "检查更新").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.check_update_async(cx);
+                                    }),
+                                )),
+                        ),
+                )
+                .into_any_element(),
+        );
+
+        // 2×2 Bento 卡片网格：一屏完整呈现，告别大面积留白与过度分页
+        div()
+            .id("settings-bento-scroll")
+            .flex_1()
+            .h_full()
+            .overflow_y_scroll()
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap_3()
+                    .child(card_general)
+                    .child(card_tunnel),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap_3()
+                    .child(card_paths)
+                    .child(card_about),
+            )
+    }
+
+    // ---------------- 弹窗（精简添加服务器 + 代理编辑器） ----------------
+
+}

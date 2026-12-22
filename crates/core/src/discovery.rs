@@ -175,6 +175,63 @@ fn insert_or_merge(
         });
 }
 
+/// 统计各本机监听端口当前的活跃 TCP 连接数（ESTABLISHED），用于代理行与 KPI 实时连接监控
+pub fn count_established_by_local_port() -> HashMap<u16, u32> {
+    let mut counts: HashMap<u16, u32> = HashMap::new();
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("netstat");
+        cmd.args(["-ano", "-p", "tcp"]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(output) = cmd.output() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 4
+                    && parts[0].eq_ignore_ascii_case("TCP")
+                    && parts[3].eq_ignore_ascii_case("ESTABLISHED")
+                    && let Some((_, port)) = split_host_port(parts[1])
+                {
+                    *counts.entry(port).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(output) = Command::new("ss").args(["-tnH", "state", "established"]).output() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 4
+                    && let Some((_, port)) = split_host_port(parts[3])
+                {
+                    *counts.entry(port).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = Command::new("lsof")
+            .args(["-nP", "-iTCP", "-sTCP:ESTABLISHED"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines().skip(1) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 9
+                    && let Some(local) = parts[8].split("->").next()
+                    && let Some((_, port)) = split_host_port(local)
+                {
+                    *counts.entry(port).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    counts
+}
+
 fn split_host_port(endpoint: &str) -> Option<(String, u16)> {
     let idx = endpoint.rfind(':')?;
     let host = endpoint[..idx].trim().to_string();

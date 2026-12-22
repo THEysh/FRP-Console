@@ -7,7 +7,7 @@ Unicode true
 !define MUI_ICON "icon.ico"
 !define MUI_UNICON "icon.ico"
 !ifndef APP_VERSION
-  !define APP_VERSION "2.0.0"
+  !define APP_VERSION "2.0.1"
 !endif
 
 Name "${APP_NAME} ${APP_VERSION}"

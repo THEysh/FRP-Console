@@ -240,6 +240,17 @@ impl FrpcManager {
         }
     }
 
+    /// 采集所有运行中 `frpc` 子进程的累计 I/O 字节数 `(rx_bytes, tx_bytes)`，用于计算实时隧道速率 (KB/s)
+    pub fn sample_io_bytes(&self) -> HashMap<String, (u64, u64)> {
+        let mut out = HashMap::new();
+        for (id, child) in &self.children {
+            if let Some(pair) = read_child_io_bytes(child) {
+                out.insert(id.clone(), pair);
+            }
+        }
+        out
+    }
+
     /// 通过 frpc Admin API 热重载；若接口不可达且进程在跑则直接重启
     pub fn reload(&mut self, frpc_bin: &str, conn: &ServerConnection) -> Result<bool> {
         if !self.is_running(&conn.id) {
@@ -333,6 +344,38 @@ fn cleanup_frpc_by_cmdline_substring(needle: &str) {
 
 #[cfg(not(windows))]
 fn cleanup_frpc_by_cmdline_substring(_needle: &str) {}
+
+#[cfg(windows)]
+fn read_child_io_bytes(child: &Child) -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS};
+    unsafe {
+        let mut counters: IO_COUNTERS = std::mem::zeroed();
+        if GetProcessIoCounters(child.as_raw_handle() as _, &mut counters) != 0 {
+            return Some((counters.ReadTransferCount, counters.WriteTransferCount));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_child_io_bytes(child: &Child) -> Option<(u64, u64)> {
+    let raw = fs::read_to_string(format!("/proc/{}/io", child.id())).ok()?;
+    let mut r = 0u64;
+    let mut w = 0u64;
+    for line in raw.lines() {
+        if let Some(val) = line.strip_prefix("rchar:") {
+            r = val.trim().parse().unwrap_or(0);
+        } else if let Some(val) = line.strip_prefix("wchar:") {
+            w = val.trim().parse().unwrap_or(0);
+        }
+    }
+    Some((r, w))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn read_child_io_bytes(_child: &Child) -> Option<(u64, u64)> {
+    None
+}
 
 fn basic_auth(user: &str, pass: &str) -> String {
     format!("Basic {}", B64.encode(format!("{}:{}", user, pass)))

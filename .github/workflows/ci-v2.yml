@@ -2,10 +2,10 @@ name: FRP-Console v2 (Rust + GPUI) CI & Release
 
 on:
   push:
-    branches: [v2-gpui]
+    branches: [main, v2-gpui]
     tags: ["v2.*"]
   pull_request:
-    branches: [v2-gpui]
+    branches: [main, v2-gpui]
   workflow_dispatch:
 
 permissions:

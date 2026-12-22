@@ -670,7 +670,7 @@ pub fn open_system_ssh_terminal(host: &str, port: u16, user: &str) -> Result<()>
             ("konsole", vec!["-e", "sh", "-c", &ssh_cmd]),
             ("xterm", vec!["-e", &ssh_cmd]),
         ] {
-            if Command::new(term).args(&args).spawn().is_ok() {
+            if Command::new(term).args(args).spawn().is_ok() {
                 return Ok(());
             }
         }

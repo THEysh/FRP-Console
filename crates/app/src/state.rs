@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use frp_core::{
     AppSettings, CaddySyncState, FrpcManager, GatewayMode, HealthStatus, ListeningPort,
@@ -62,6 +63,14 @@ pub struct AppData {
     pub latency_history: Vec<u32>,
     /// 最近 20 次探测的在线代理数历史，用于 KPI 微型实时趋势图
     pub online_history: Vec<usize>,
+    /// 实时隧道流量采样（基于内核进程 I/O 计数器，零额外开销）
+    pub last_io_bytes: HashMap<String, (u64, u64)>,
+    pub last_io_time: Option<Instant>,
+    pub total_bps: u64,
+    pub total_session_bytes: u64,
+    pub traffic_history_kbps: Vec<u32>,
+    /// 各本地端口当前活跃 TCP 连接数（ESTABLISHED）
+    pub active_conns_by_port: HashMap<u16, u32>,
 }
 
 impl AppData {
@@ -97,6 +106,12 @@ impl AppData {
             reconnect_failures: HashMap::new(),
             latency_history: Vec::new(),
             online_history: Vec::new(),
+            last_io_bytes: HashMap::new(),
+            last_io_time: None,
+            total_bps: 0,
+            total_session_bytes: 0,
+            traffic_history_kbps: Vec::new(),
+            active_conns_by_port: HashMap::new(),
         };
         if this.settings.frpc_path.is_empty() {
             this.push_log("[提示] 未自动发现 frpc.exe，请在设置中配置或放入 resources/frpc/frpc.exe");
@@ -267,6 +282,35 @@ impl AppData {
         self.frpc.stop_all();
         self.rebuild_proxy_items();
         self.set_banner(true, "已停止全部隧道");
+    }
+
+    /// 采样所有运行中 frpc 子进程的内核 I/O 吞吐量，计算实时隧道速率 (B/s) 与累计流量
+    pub fn sample_traffic(&mut self) {
+        let now = Instant::now();
+        let cur = self.frpc.sample_io_bytes();
+        let sum_now: u64 = cur.values().map(|(r, w)| r.saturating_add(*w)).sum();
+        self.total_session_bytes = sum_now;
+
+        if let Some(prev_t) = self.last_io_time {
+            let dt = now.duration_since(prev_t).as_secs_f64().max(0.2);
+            let mut delta_bytes: u64 = 0;
+            for (cid, (r, w)) in &cur {
+                let total_c = r.saturating_add(*w);
+                if let Some((pr, pw)) = self.last_io_bytes.get(cid) {
+                    let prev_c = pr.saturating_add(*pw);
+                    delta_bytes = delta_bytes.saturating_add(total_c.saturating_sub(prev_c));
+                }
+            }
+            self.total_bps = (delta_bytes as f64 / dt) as u64;
+            let kbps = (self.total_bps / 1024) as u32;
+            self.traffic_history_kbps.push(kbps);
+            if self.traffic_history_kbps.len() > 20 {
+                let drop_n = self.traffic_history_kbps.len() - 20;
+                self.traffic_history_kbps.drain(0..drop_n);
+            }
+        }
+        self.last_io_bytes = cur;
+        self.last_io_time = Some(now);
     }
 
     pub fn push_log(&mut self, msg: impl Into<String>) {
