@@ -161,27 +161,27 @@ impl FrpConsoleApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("留空自动从服务器读取 / 部署时生成"));
 
         let sub = cx.observe(&search_input, |_, _, cx| cx.notify());
-        let sub_pn = cx.observe(&p_name, |this, _, cx| {
-            this.proxy_modal_error = None;
+        let sub_pn = cx.observe(&p_name, |_, _, cx| cx.notify());
+        let sub_pip = cx.observe(&p_local_ip, |_, _, cx| cx.notify());
+        let sub_pp = cx.observe(&p_local_port, |_, _, cx| cx.notify());
+        // 注意：InputState 光标闪烁与失焦也会触发 observe；仅在域名文本真正变化时才清除 DNS 检测结果！
+        let sub_pt = cx.observe(&p_target, |this, state, cx| {
+            let cur_dom = state
+                .read(cx)
+                .value()
+                .trim()
+                .split([',', '，', ' '])
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or("")
+                .to_string();
+            if let Some((ref tested_dom, _)) = this.proxy_dns_result
+                && *tested_dom != cur_dom
+            {
+                this.proxy_dns_result = None;
+            }
             cx.notify();
         });
-        let sub_pip = cx.observe(&p_local_ip, |this, _, cx| {
-            this.proxy_modal_error = None;
-            cx.notify();
-        });
-        let sub_pp = cx.observe(&p_local_port, |this, _, cx| {
-            this.proxy_modal_error = None;
-            cx.notify();
-        });
-        let sub_pt = cx.observe(&p_target, |this, _, cx| {
-            this.proxy_dns_result = None;
-            this.proxy_modal_error = None;
-            cx.notify();
-        });
-        let sub_sh = cx.observe(&s_host, |this, _, cx| {
-            this.server_modal_error = None;
-            cx.notify();
-        });
+        let sub_sh = cx.observe(&s_host, |_, _, cx| cx.notify());
         let first_conn_id = data
             .settings
             .connections
@@ -1194,7 +1194,7 @@ impl FrpConsoleApp {
         let pending_list = self.data.pending_caddy_proxies();
         let pending_count = pending_list.len();
         let first_pending_cid = pending_list.first().map(|x| x.connection_id.clone());
-        let is_proxy_tab = matches!(self.tab, NavTab::Overview | NavTab::Proxies);
+        let is_proxy_tab = self.tab == NavTab::Proxies;
 
         div()
             .h(px(42.0))
@@ -1297,7 +1297,7 @@ impl FrpConsoleApp {
 
     // ---------------- 概览 & 代理映射页 ----------------
 
-    fn render_metric_strip(&self) -> impl IntoElement {
+    fn render_metric_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let total = self.data.proxies.len();
         let healthy = self
@@ -1420,29 +1420,109 @@ impl FrpConsoleApp {
                 ),
                 if total == 0 { 0.0 } else { healthy as f32 / total as f32 },
             ))
-            .child(kpi_card(
-                p.violet,
-                "隧道节点",
-                "独立 frpc 进程".into(),
-                format!("{}/{}", online_nodes, total_nodes),
-                "运行中",
-                if total_nodes == 0 {
-                    "前往「服务器」添加节点".into()
-                } else {
-                    self.data
-                        .settings
-                        .connections
-                        .iter()
-                        .map(|c| c.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                },
-                if total_nodes == 0 {
+            .child({
+                let has_stopped = total_nodes > 0 && online_nodes < total_nodes;
+                let ratio = if total_nodes == 0 {
                     0.0
                 } else {
                     online_nodes as f32 / total_nodes as f32
-                },
-            ))
+                };
+                div()
+                    .flex_1()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(if has_stopped {
+                        p.amber.opacity(0.45)
+                    } else {
+                        p.border
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .size(px(6.0))
+                                            .rounded_full()
+                                            .bg(if has_stopped { p.amber } else { p.violet }),
+                                    )
+                                    .child(div().text_xs().text_color(p.text_secondary).child("隧道节点")),
+                            )
+                            .when(has_stopped, |row| {
+                                row.child(
+                                    self.accent_btn("kpi-start-all", "▶ 启动全部")
+                                        .py_0p5()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_all_tunnels(cx);
+                                            this.trigger_health_check_async(cx);
+                                        })),
+                                )
+                            })
+                            .when(!has_stopped, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child("独立 frpc 进程"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child(format!("{}/{}", online_nodes, total_nodes)),
+                            )
+                            .child(div().text_xs().text_color(p.text_muted).child("运行中")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(if total_nodes == 0 {
+                                "前往「服务器」添加节点".into()
+                            } else {
+                                self.data
+                                    .settings
+                                    .connections
+                                    .iter()
+                                    .map(|c| c.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" · ")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .h(px(3.0))
+                            .w_full()
+                            .rounded_full()
+                            .bg(p.elevated)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(ratio.clamp(0.04, 1.0)))
+                                    .rounded_full()
+                                    .bg(if has_stopped { p.amber } else { p.violet }),
+                            ),
+                    )
+            })
             .child(kpi_card(
                 if pending > 0 { p.amber } else { p.emerald },
                 "Caddy 同步",
@@ -1690,23 +1770,57 @@ impl FrpConsoleApp {
                                     .text_color(p.cyan)
                                     .child(item.public_address.clone()),
                             )
-                            .child(
+                            .child({
+                                let conn_running = self
+                                    .data
+                                    .settings
+                                    .connections
+                                    .iter()
+                                    .find(|c| c.id == item.connection_id)
+                                    .is_some_and(|c| c.tunnel_running);
+                                let cid_start = item.connection_id.clone();
                                 div()
                                     .w(px(108.0))
                                     .flex_shrink_0()
                                     .flex()
                                     .justify_end()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(cell_bg)
-                                            .text_color(cell_fg)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(status_text),
-                                    ),
-                            )
+                                    .when(!conn_running, |cell| {
+                                        cell.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            div()
+                                                .id(("row-start-tun", orig_idx))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .bg(p.amber.opacity(0.18))
+                                                .border_1()
+                                                .border_color(p.amber.opacity(0.45))
+                                                .hover(|h| h.bg(p.amber.opacity(0.28)))
+                                                .text_color(p.amber)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.data.toggle_tunnel(&cid_start);
+                                                    this.trigger_health_check_async(cx);
+                                                }))
+                                                .child("▶ 启动隧道"),
+                                        )
+                                    })
+                                    .when(conn_running, |cell| {
+                                        cell.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(cell_bg)
+                                                .text_color(cell_fg)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(status_text),
+                                        )
+                                    })
+                            })
                             .child({
                                 let copy_addr = item.public_address.clone();
                                 let open_url = if item.public_address.starts_with("http://")
@@ -4461,12 +4575,12 @@ impl Render for FrpConsoleApp {
 
         // 按页面定制专属布局，不再所有页面硬挂 KPI 卡片和代理抽屉！
         let page_content: AnyElement = match self.tab {
-            NavTab::Overview | NavTab::Proxies => div()
+            NavTab::Proxies => div()
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(self.render_metric_strip())
+                .child(self.render_metric_strip(cx))
                 .child(
                     div()
                         .flex_1()

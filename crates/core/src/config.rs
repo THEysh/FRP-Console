@@ -37,6 +37,18 @@ impl ProxyConfig {
                 if self.custom_domains.iter().all(|d| d.trim().is_empty()) {
                     anyhow::bail!("HTTP/HTTPS 代理必须至少填写一个域名");
                 }
+                for dom in &self.custom_domains {
+                    let clean = dom
+                        .trim()
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://");
+                    if clean.contains(':') || clean.parse::<std::net::IpAddr>().is_ok() {
+                        anyhow::bail!(
+                            "「{}」不是有效域名；若想通过 IP:端口 直连，请切换到「TCP · 端口直连」并填远端端口",
+                            dom.trim()
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -373,5 +385,25 @@ mod tests {
         let rendered = FrpcConfig::from_connection(&conn, vec![https_proxy]).render_toml();
         assert!(rendered.contains("type = \"http\""));
         assert!(!rendered.contains("type = \"https\""));
+    }
+
+    #[test]
+    fn validate_rejects_ip_or_port_in_http_domain() {
+        let bad = ProxyConfig {
+            name: "jellyfin".into(),
+            proxy_type: ProxyType::Http,
+            local_ip: "127.0.0.1".into(),
+            local_port: 26296,
+            remote_port: None,
+            custom_domains: vec!["154.36.178.229:26296".into()],
+            use_compression: true,
+        };
+        assert!(bad.validate().is_err());
+
+        let good = ProxyConfig {
+            custom_domains: vec!["jellyfin.theysh.cn".into()],
+            ..bad
+        };
+        assert!(good.validate().is_ok());
     }
 }

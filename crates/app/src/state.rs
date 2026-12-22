@@ -12,7 +12,6 @@ use frp_core::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
-    Overview,
     Proxies,
     Discovery,
     Server,
@@ -21,8 +20,7 @@ pub enum NavTab {
 }
 
 impl NavTab {
-    pub const ALL: [NavTab; 6] = [
-        NavTab::Overview,
+    pub const ALL: [NavTab; 5] = [
         NavTab::Proxies,
         NavTab::Discovery,
         NavTab::Server,
@@ -32,7 +30,6 @@ impl NavTab {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Overview => "概览",
             Self::Proxies => "代理映射",
             Self::Discovery => "服务发现",
             Self::Server => "服务器",
@@ -472,10 +469,22 @@ impl AppData {
             return;
         }
 
+        let mut auto_started = false;
         let reloaded = if self.settings.auto_reload {
-            self.frpc
-                .reload(&self.settings.frpc_path, &conn)
-                .unwrap_or(false)
+            if self.frpc.is_running(conn_id) {
+                self.frpc
+                    .reload(&self.settings.frpc_path, &conn)
+                    .unwrap_or(false)
+            } else if !self.settings.frpc_path.is_empty() {
+                if self.frpc.start(&self.settings.frpc_path, &conn).is_ok() {
+                    self.desired_running.insert(conn_id.to_string());
+                    self.reconnect_failures.remove(conn_id);
+                    auto_started = true;
+                }
+                false
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -488,24 +497,24 @@ impl AppData {
                 .iter()
                 .any(|d| !d.contains('*') && !conn.is_domain_synced(d));
 
+        let suffix = if reloaded {
+            "并已热重载"
+        } else if auto_started {
+            "并已自动启动隧道"
+        } else {
+            ""
+        };
+
         if needs_caddy {
             self.set_banner(
                 false,
                 format!(
                     "代理「{}」已保存{}，但域名尚未同步到 Caddy，请点「同步 Caddy」",
-                    proxy.name,
-                    if reloaded { "并热重载" } else { "" }
+                    proxy.name, suffix
                 ),
             );
         } else {
-            self.set_banner(
-                true,
-                format!(
-                    "代理「{}」已保存{}",
-                    proxy.name,
-                    if reloaded { "并已热重载" } else { "" }
-                ),
-            );
+            self.set_banner(true, format!("代理「{}」已保存{}", proxy.name, suffix));
         }
     }
 
