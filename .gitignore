@@ -1,50 +1,13 @@
-# 依赖与构建产物
-node_modules/
-npm-debug.log*
-dist/
-dist-new/
-dist-*/
-.build-test*/
-.npm-cache/
-
-# 运行期数据（便携版会在 exe 同级生成）
-frp-console-data/
-frp-console-backups/
-# 源码模式在受限会话（如 DSH 沙箱）里的开发数据目录
-.frp-console-data/
-
-# 本机常驻的 frpc 运行时（frpc.exe + 含 token 的 frpc.toml，绝不入库）
-runtime/
-
-# 打包前自动下载的 frpc 与内置压缩 frps.gz（由 tools/fetch-frpc.cjs 与 fetch-frps.cjs 现取现用）
-vendor/frpc/
-vendor/frps/
-
-# 本地日志与临时文件
+/target/
+/node_modules/
+/.e2e/
+/dist/
+**/*.rs.bk
+*.pdb
 *.log
-*.tmp
-*.bak
+.DS_Store
 Thumbs.db
-desktop.ini
-
-# 编辑器 / 工具
 .vscode/
 .idea/
-.workbuddy/
-# UI 自动化截图输出
-.shots/
-# 截图演示用的隔离数据目录
-.demo/
-# 端到端回归用的隔离沙箱（临时 settings/frpc.toml，绝不入库）
-.e2e/
-# E2E 跑批时的一次性数据目录（tests/e2e/run.cjs 生成）
-.e2e-tmp/
-
-# 打包时的工作目录残留
-__pycache__/
-
-# 本地文档（含真实服务器地址与内部排查过程，不入公开仓库）
-测试报告-*.md
-测试计划-*.md
-端口放行覆盖清单与改造方案.md
-证书同步与UI修复方案.md
+AUDIT-*.md
+测试总结-*.md
