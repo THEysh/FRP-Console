@@ -58,6 +58,10 @@ pub struct AppData {
     pub desired_running: HashSet<String>,
     /// 连续自动重连失败次数（超过 3 次自动停止重试，避免死循环）
     pub reconnect_failures: HashMap<String, u32>,
+    /// 最近 20 次探测的平均延迟历史（ms），用于 KPI 微型实时趋势图
+    pub latency_history: Vec<u32>,
+    /// 最近 20 次探测的在线代理数历史，用于 KPI 微型实时趋势图
+    pub online_history: Vec<usize>,
 }
 
 impl AppData {
@@ -91,6 +95,8 @@ impl AppData {
             server_errors: HashMap::new(),
             desired_running: HashSet::new(),
             reconnect_failures: HashMap::new(),
+            latency_history: Vec::new(),
+            online_history: Vec::new(),
         };
         if this.settings.frpc_path.is_empty() {
             this.push_log("[提示] 未自动发现 frpc.exe，请在设置中配置或放入 resources/frpc/frpc.exe");

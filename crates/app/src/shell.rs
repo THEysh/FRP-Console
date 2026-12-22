@@ -45,31 +45,20 @@ enum ServerSubTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsSection {
-    General,
-    Tunnel,
-    Paths,
-    About,
+enum DiscoveryFilter {
+    Common,
+    All,
+    Mapped,
 }
 
-impl SettingsSection {
-    const ALL: [Self; 4] = [Self::General, Self::Tunnel, Self::Paths, Self::About];
+impl DiscoveryFilter {
+    const ALL: [Self; 3] = [Self::Common, Self::All, Self::Mapped];
 
     fn title(self) -> &'static str {
         match self {
-            Self::General => "常规与外观",
-            Self::Tunnel => "隧道与探测",
-            Self::Paths => "路径与数据",
-            Self::About => "关于与更新",
-        }
-    }
-
-    fn desc(self) -> &'static str {
-        match self {
-            Self::General => "主题色彩、开机自启与托盘",
-            Self::Tunnel => "热重载、重连与探测间隔",
-            Self::Paths => "frpc 路径与独立数据目录",
-            Self::About => "版本信息与镜像自动更新",
+            Self::Common => "常用服务",
+            Self::All => "全部端口",
+            Self::Mapped => "已穿透",
         }
     }
 }
@@ -85,9 +74,10 @@ enum LogSource {
 pub struct FrpConsoleApp {
     tab: NavTab,
     server_sub_tab: ServerSubTab,
-    settings_section: SettingsSection,
+    discovery_filter: DiscoveryFilter,
     dark_mode: bool,
     show_inspector: bool,
+    show_activity_feed: bool,
     selected_proxy_idx: Option<usize>,
     selected_server_idx: Option<usize>,
     busy_task: Option<String>,
@@ -192,9 +182,10 @@ impl FrpConsoleApp {
         let app = Self {
             tab: NavTab::Proxies,
             server_sub_tab: ServerSubTab::Overview,
-            settings_section: SettingsSection::General,
+            discovery_filter: DiscoveryFilter::Common,
             dark_mode,
             show_inspector: true,
+            show_activity_feed: true,
             selected_proxy_idx: if data.proxies.is_empty() { None } else { Some(0) },
             selected_server_idx: if data.settings.connections.is_empty() {
                 None
@@ -263,6 +254,7 @@ impl FrpConsoleApp {
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     apply_health_results(&mut this.data.proxies, &results);
+                    record_health_sample(&mut this.data);
                     cx.notify();
                 });
             }
@@ -443,6 +435,7 @@ impl FrpConsoleApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 apply_health_results(&mut this.data.proxies, &results);
+                record_health_sample(&mut this.data);
                 this.busy_task = None;
                 this.data.set_banner(true, "三层健康探测已完成");
                 cx.notify();
@@ -1393,33 +1386,107 @@ impl FrpConsoleApp {
                 )
         };
 
+        let spark_bars = |values: &[u32], color: Hsla| {
+            let max_v = values.iter().copied().max().unwrap_or(1).max(1) as f32;
+            let padded_len = 16usize;
+            let start = values.len().saturating_sub(padded_len);
+            let slice = &values[start..];
+            let missing = padded_len.saturating_sub(slice.len());
+            div()
+                .h(px(20.0))
+                .w_full()
+                .flex()
+                .items_end()
+                .gap(px(2.0))
+                .children((0..missing).map(|_| {
+                    div()
+                        .flex_1()
+                        .h(px(2.0))
+                        .rounded_xs()
+                        .bg(p.elevated)
+                }))
+                .children(slice.iter().map(|&v| {
+                    let pct = if v == 0 {
+                        0.12
+                    } else {
+                        (v as f32 / max_v).clamp(0.18, 1.0)
+                    };
+                    div()
+                        .flex_1()
+                        .h(px(20.0 * pct))
+                        .rounded_xs()
+                        .bg(if v == 0 { p.elevated } else { color.opacity(0.75) })
+                }))
+        };
+
+        let online_vals: Vec<u32> = self.data.online_history.iter().map(|&x| x as u32).collect();
+
         div()
             .px_4()
             .pt_3()
             .pb_2()
             .flex()
             .gap_2p5()
-            .child(kpi_card(
-                p.cyan,
-                "在线代理",
-                format!("共 {} 条", total),
-                format!("{}", healthy),
-                "正常",
-                format!(
-                    "HTTP/S {} · TCP/UDP {}",
-                    self.data
-                        .proxies
-                        .iter()
-                        .filter(|x| matches!(x.proxy_type, ProxyType::Http | ProxyType::Https))
-                        .count(),
-                    self.data
-                        .proxies
-                        .iter()
-                        .filter(|x| matches!(x.proxy_type, ProxyType::Tcp | ProxyType::Udp))
-                        .count()
-                ),
-                if total == 0 { 0.0 } else { healthy as f32 / total as f32 },
-            ))
+            .child(
+                div()
+                    .flex_1()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(div().size(px(6.0)).rounded_full().bg(p.cyan))
+                                    .child(div().text_xs().text_color(p.text_secondary).child("在线代理")),
+                            )
+                            .child(div().text_xs().text_color(p.text_muted).child(format!("共 {} 条", total))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child(format!("{}", healthy)),
+                            )
+                            .child(div().text_xs().text_color(p.text_muted).child("正常")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!(
+                                "HTTP/S {} · TCP/UDP {}",
+                                self.data
+                                    .proxies
+                                    .iter()
+                                    .filter(|x| matches!(x.proxy_type, ProxyType::Http | ProxyType::Https))
+                                    .count(),
+                                self.data
+                                    .proxies
+                                    .iter()
+                                    .filter(|x| matches!(x.proxy_type, ProxyType::Tcp | ProxyType::Udp))
+                                    .count()
+                            )),
+                    )
+                    .child(spark_bars(&online_vals, p.cyan)),
+            )
             .child({
                 let has_stopped = total_nodes > 0 && online_nodes < total_nodes;
                 let ratio = if total_nodes == 0 {
@@ -1540,19 +1607,165 @@ impl FrpConsoleApp {
                 },
                 if pending > 0 { 0.45 } else { 1.0 },
             ))
-            .child(kpi_card(
-                p.emerald,
-                "平均延迟",
-                format!("{} 个本机端口", self.data.listeners.len()),
-                if avg_ms > 0 {
-                    format!("{}", avg_ms)
-                } else {
-                    "--".into()
-                },
-                "ms",
-                format!("后台每 {} 秒自动静默探测", self.data.settings.poll_interval_secs),
-                if avg_ms > 0 { 0.78 } else { 0.1 },
-            ))
+            .child(
+                div()
+                    .flex_1()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(div().size(px(6.0)).rounded_full().bg(p.emerald))
+                                    .child(div().text_xs().text_color(p.text_secondary).child("平均延迟")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(format!("{} 个本机端口", self.data.listeners.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child(if avg_ms > 0 {
+                                        format!("{}", avg_ms)
+                                    } else {
+                                        "--".into()
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(p.text_muted).child("ms")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!("每 {} 秒静默探测 · 实时趋势", self.data.settings.poll_interval_secs)),
+                    )
+                    .child(spark_bars(&self.data.latency_history, p.emerald)),
+            )
+    }
+
+    /// 代理页底部可折叠「实时动态」面板：直接呈现最近 6 条隧道与探测动态，告别大面积空白
+    fn render_activity_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let recent: Vec<String> = self.data.logs.iter().rev().take(6).cloned().collect();
+
+        div()
+            .px_4()
+            .pb_2p5()
+            .child(
+                div()
+                    .w_full()
+                    .rounded_lg()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_3p5()
+                            .py_1p5()
+                            .bg(p.surface_alt)
+                            .when(self.show_activity_feed, |el| {
+                                el.border_b_1().border_color(p.border_subtle)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().size(px(6.0)).rounded_full().bg(p.emerald))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("实时动态"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(format!("最近 {} 条事件", recent.len())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(self.ghost_btn("act-all-logs", "完整日志 →").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.tab = NavTab::Logs;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        self.ghost_btn(
+                                            "act-toggle",
+                                            if self.show_activity_feed { "收起" } else { "展开" },
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_activity_feed = !this.show_activity_feed;
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .when(self.show_activity_feed, |box_el| {
+                        box_el.child(
+                            div()
+                                .h(px(96.0))
+                                .px_3p5()
+                                .py_2()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(recent.into_iter().map(|line| {
+                                    let tone = if line.contains("[WARN]") || line.contains("失败") || line.contains("异常") {
+                                        p.amber
+                                    } else if line.contains("[OK]") || line.contains("自动启动") || line.contains("就绪") {
+                                        p.emerald
+                                    } else {
+                                        p.text_secondary
+                                    };
+                                    div()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .text_xs()
+                                        .text_color(tone)
+                                        .child(line)
+                                })),
+                        )
+                    }),
+            )
     }
 
     fn render_proxies_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2848,6 +3061,36 @@ impl FrpConsoleApp {
                                 ))
                             }),
                     )
+                    .when(!c.caddy_synced_domains.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p_2p5()
+                                .rounded_lg()
+                                .bg(p.surface_alt)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child("已托管 HTTPS 域名："),
+                                )
+                                .children(c.caddy_synced_domains.iter().map(|d| {
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(p.emerald.opacity(0.14))
+                                        .text_xs()
+                                        .text_color(p.emerald)
+                                        .child(d.clone())
+                                })),
+                        )
+                    })
                     // 底部清爽运维操作条
                     .child(
                         div()
@@ -3176,10 +3419,69 @@ impl FrpConsoleApp {
     fn render_discovery_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let mapped_ports: std::collections::HashSet<u16> =
+            self.data.proxies.iter().map(|x| x.local_port).collect();
+
+        let classify_port = |port: u16, proc_name: &str| -> (&'static str, Hsla, bool) {
+            let lower = proc_name.to_ascii_lowercase();
+            if mapped_ports.contains(&port) {
+                return ("已穿透", p.emerald, true);
+            }
+            if matches!(
+                port,
+                80 | 443 | 3000 | 3001 | 4000 | 5000 | 5173 | 5174 | 7860 | 8000 | 8080 | 8081
+                    | 8096 | 8188 | 8443 | 8888 | 9000 | 9090 | 11434 | 26296 | 44881
+            ) || lower.contains("node")
+                || lower.contains("python")
+                || lower.contains("jellyfin")
+                || lower.contains("nginx")
+                || lower.contains("caddy")
+                || lower.contains("docker")
+                || lower.contains("wsl")
+                || lower.contains("java")
+                || lower.contains("go")
+                || lower.contains("ollama")
+            {
+                return ("Web / 应用", p.cyan, true);
+            }
+            if matches!(port, 3306 | 5432 | 6379 | 27017 | 1433) {
+                return ("数据库", p.violet, true);
+            }
+            if matches!(port, 22 | 3389 | 5900) {
+                return ("远程访问", p.amber, true);
+            }
+            if port < 49152 && !lower.contains("svchost") && !lower.contains("system") {
+                return ("本地服务", p.text_secondary, true);
+            }
+            ("系统端口", p.text_muted, false)
+        };
+
+        let total_all = self.data.listeners.len();
+        let total_common = self
+            .data
+            .listeners
+            .iter()
+            .filter(|l| classify_port(l.port, &l.process_name).2)
+            .count();
+        let total_mapped = self
+            .data
+            .listeners
+            .iter()
+            .filter(|l| mapped_ports.contains(&l.port))
+            .count();
+
         let list: Vec<_> = self
             .data
             .listeners
             .iter()
+            .filter(|l| {
+                let (_, _, is_common) = classify_port(l.port, &l.process_name);
+                match self.discovery_filter {
+                    DiscoveryFilter::Common => is_common,
+                    DiscoveryFilter::All => true,
+                    DiscoveryFilter::Mapped => mapped_ports.contains(&l.port),
+                }
+            })
             .filter(|l| {
                 if query.is_empty() {
                     return true;
@@ -3214,12 +3516,43 @@ impl FrpConsoleApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child(format!("本机监听端口（共 {} 个）", list.len())),
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child(format!("本机监听端口（显示 {} / {}）", list.len(), total_all)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .children(DiscoveryFilter::ALL.into_iter().map(|f| {
+                                                let active = self.discovery_filter == f;
+                                                let cnt = match f {
+                                                    DiscoveryFilter::Common => total_common,
+                                                    DiscoveryFilter::All => total_all,
+                                                    DiscoveryFilter::Mapped => total_mapped,
+                                                };
+                                                let label = format!("{} ({})", f.title(), cnt);
+                                                let btn = if active {
+                                                    self.accent_btn(("disc-f", f as usize), label)
+                                                } else {
+                                                    self.ghost_btn(("disc-f", f as usize), label)
+                                                };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.discovery_filter = f;
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    ),
                             )
                             .child(self.subtle_btn("disc-refresh", "重新扫描").on_click(
                                 cx.listener(|this, _, _, cx| {
@@ -3237,11 +3570,12 @@ impl FrpConsoleApp {
                             .flex()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child(div().w(px(100.0)).child("端口"))
-                            .child(div().w(px(160.0)).child("监听地址"))
-                            .child(div().w(px(100.0)).child("PID"))
+                            .child(div().w(px(90.0)).child("端口"))
+                            .child(div().w(px(108.0)).child("分类"))
+                            .child(div().w(px(140.0)).child("监听地址"))
+                            .child(div().w(px(80.0)).child("PID"))
                             .child(div().flex_1().child("进程名"))
-                            .child(div().w(px(120.0)).text_right().child("操作")),
+                            .child(div().w(px(110.0)).text_right().child("操作")),
                     )
                     .child(
                         div()
@@ -3250,8 +3584,18 @@ impl FrpConsoleApp {
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
+                            .when(list.is_empty(), |el| {
+                                el.items_center().justify_center().child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child("当前筛选下没有监听端口，可切换到「全部端口」或点击「重新扫描」"),
+                                )
+                            })
                             .children(list.into_iter().enumerate().map(|(idx, l)| {
                                 let port = l.port;
+                                let (cat_label, cat_color, _) = classify_port(l.port, &l.process_name);
+                                let is_mapped = mapped_ports.contains(&port);
                                 let pname = l
                                     .process_name
                                     .trim_end_matches(".exe")
@@ -3268,20 +3612,31 @@ impl FrpConsoleApp {
                                     .hover(|h| h.bg(p.hover.opacity(0.5)))
                                     .child(
                                         div()
-                                            .w(px(100.0))
+                                            .w(px(90.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.cyan)
                                             .child(format!(":{}", l.port)),
                                     )
                                     .child(
+                                        div().w(px(108.0)).child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(cat_color.opacity(0.14))
+                                                .text_color(cat_color)
+                                                .child(cat_label),
+                                        ),
+                                    )
+                                    .child(
                                         div()
-                                            .w(px(160.0))
+                                            .w(px(140.0))
                                             .text_color(p.text_secondary)
                                             .child(l.bind_addr.clone()),
                                     )
                                     .child(
                                         div()
-                                            .w(px(100.0))
+                                            .w(px(80.0))
                                             .text_color(p.text_muted)
                                             .child(l.pid.to_string()),
                                     )
@@ -3292,19 +3647,21 @@ impl FrpConsoleApp {
                                             .child(l.process_name.clone()),
                                     )
                                     .child(
-                                        div().w(px(120.0)).flex().justify_end().child(
-                                            self.accent_btn(("pub-port", idx), "一键发布")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.open_new_proxy_modal(
-                                                            &pname,
-                                                            Some(port),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        ),
+                                        div().w(px(110.0)).flex().justify_end().child({
+                                            let btn = if is_mapped {
+                                                self.subtle_btn(("pub-port", idx), "再建一条")
+                                            } else {
+                                                self.accent_btn(("pub-port", idx), "一键发布")
+                                            };
+                                            btn.on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_new_proxy_modal(
+                                                    &pname,
+                                                    Some(port),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                        }),
                                     )
                             })),
                     ),
@@ -3447,26 +3804,65 @@ impl FrpConsoleApp {
             .update_info
             .as_ref()
             .map(|u| u.download_url.clone());
+        let cur_secs = self.data.settings.poll_interval_secs;
 
-        let setting_row = |title: &'static str, desc: String, right: AnyElement| {
+        let bento_card = |accent: Hsla, title: &'static str, subtitle: &'static str, body: AnyElement| {
             div()
-                .py_3p5()
-                .border_b_1()
-                .border_color(p.border_subtle)
+                .flex_1()
+                .min_w_0()
+                .rounded_lg()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().size(px(7.0)).rounded_full().bg(accent))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(title),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(subtitle)),
+                )
+                .child(body)
+        };
+
+        let row_item = |title: &'static str, desc: String, right: AnyElement| {
+            div()
+                .py_2()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_4()
+                .gap_3()
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
                         .gap_0p5()
                         .child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text)
                                 .child(title),
@@ -3476,13 +3872,18 @@ impl FrpConsoleApp {
                 .child(div().flex_shrink_0().child(right))
         };
 
-        let right_panel: AnyElement = match self.settings_section {
-            SettingsSection::General => div()
+        // 1. 外观与系统卡片
+        let card_general = bento_card(
+            p.cyan,
+            "外观与系统",
+            "主题 · 自启 · 托盘",
+            div()
                 .flex()
                 .flex_col()
-                .child(setting_row(
+                .gap_1()
+                .child(row_item(
                     "界面主题",
-                    "默认采用 Argus 深炭黑低对比护眼配色，可随时切换浅色模式".into(),
+                    "Argus 深炭黑护眼配色 / 极简浅色".into(),
                     div()
                         .flex()
                         .gap_1()
@@ -3508,9 +3909,9 @@ impl FrpConsoleApp {
                         })
                         .into_any_element(),
                 ))
-                .child(setting_row(
+                .child(row_item(
                     "Windows 开机自启",
-                    "登录系统后自动启动 FRP 控制台（写入 HKCU\\...\\Run，无需管理员权限）".into(),
+                    "写入 HKCU\\...\\Run，无需管理员权限".into(),
                     self.toggle_switch("sw-autostart", self.launch_at_login)
                         .on_click(cx.listener(|this, _, _, cx| {
                             let next = !this.launch_at_login;
@@ -3536,9 +3937,9 @@ impl FrpConsoleApp {
                         }))
                         .into_any_element(),
                 ))
-                .child(setting_row(
-                    "系统托盘常驻",
-                    "程序已内置原生 Windows 系统托盘图标，右键可随时唤起主窗口或退出".into(),
+                .child(row_item(
+                    "关闭窗口最小化到托盘",
+                    "点 X 后隐藏至系统托盘继续后台穿透，右键托盘彻底退出".into(),
                     div()
                         .px_2()
                         .py_0p5()
@@ -3550,254 +3951,324 @@ impl FrpConsoleApp {
                         .into_any_element(),
                 ))
                 .into_any_element(),
+        );
 
-            SettingsSection::Tunnel => {
-                let cur_secs = self.data.settings.poll_interval_secs;
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(setting_row(
-                        "保存代理自动热重载",
-                        "新增、编辑或删除代理后，自动通过 frpc Admin API 热重载，不断开已有连接"
-                            .into(),
-                        self.toggle_switch("sw-autoreload", self.data.settings.auto_reload)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.data.settings.auto_reload = !this.data.settings.auto_reload;
-                                let _ = save_settings(&this.data.settings);
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    ))
-                    .child(setting_row(
-                        "断线自动重连",
-                        "frpc 进程异常退出时自动尝试恢复连接".into(),
-                        self.toggle_switch("sw-autoreconn", self.data.settings.auto_reconnect)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.data.settings.auto_reconnect =
-                                    !this.data.settings.auto_reconnect;
-                                let _ = save_settings(&this.data.settings);
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    ))
-                    .child(setting_row(
-                        "后台三层健康探测间隔",
-                        "控制后台自动探测本地端口、FRP 隧道与公网 TLS 的频率（全异步不阻塞界面）"
-                            .into(),
-                        div()
-                            .flex()
-                            .gap_1()
-                            .children([3u64, 5, 10, 30].into_iter().map(|sec| {
-                                let active = cur_secs == sec;
-                                let b = if active {
-                                    self.accent_btn(("poll-sec", sec as usize), format!("{}s", sec))
-                                } else {
-                                    self.subtle_btn(("poll-sec", sec as usize), format!("{}s", sec))
-                                };
-                                b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.data.settings.poll_interval_secs = sec;
-                                    let _ = save_settings(&this.data.settings);
-                                    this.data
-                                        .set_banner(true, format!("后台探测间隔已调整为 {} 秒", sec));
-                                    cx.notify();
-                                }))
-                            }))
-                            .into_any_element(),
-                    ))
-                    .into_any_element()
-            }
-
-            SettingsSection::Paths => div()
+        // 2. 隧道与健康探测卡片
+        let card_tunnel = bento_card(
+            p.violet,
+            "隧道与健康探测",
+            "热重载 · 自动重连 · 频率",
+            div()
                 .flex()
                 .flex_col()
-                .child(setting_row(
-                    "frpc 可执行文件",
-                    frpc_path_str,
-                    div()
-                        .flex()
-                        .gap_1p5()
-                        .when_some(frpc_dir, |row, dir| {
-                            row.child(self.subtle_btn("open-frpc-dir", "打开目录").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Err(e) = open_dir_in_explorer(&dir) {
-                                        this.data.set_banner(false, format!("打开失败: {}", e));
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
-                        })
-                        .child(self.accent_btn("rediscover-frpc", "自动探测").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(found) = discover_frpc_binary() {
-                                    this.data.settings.frpc_path = found.clone();
-                                    let _ = save_settings(&this.data.settings);
-                                    this.data.set_banner(true, format!("已发现 frpc: {}", found));
-                                } else {
-                                    this.data.set_banner(
-                                        false,
-                                        "未找到 frpc.exe，请放入 resources/frpc/ 目录",
-                                    );
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .into_any_element(),
-                ))
-                .child(setting_row(
-                    "v2 独立数据目录",
-                    format!("{}（存放 settings.json、DPAPI 加密凭据与各连接 frpc.toml）", data_path_str),
-                    self.subtle_btn("open-data-dir", "打开目录")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(e) = open_dir_in_explorer(&data_path) {
-                                this.data.set_banner(false, format!("打开失败: {}", e));
-                                cx.notify();
-                            }
-                        }))
-                        .into_any_element(),
-                ))
-                .into_any_element(),
-
-            SettingsSection::About => div()
-                .flex()
-                .flex_col()
-                .child(setting_row(
-                    "FRP 控制台 v2",
-                    format!(
-                        "版本 v{} · Rust + GPUI DirectX 11 原生 GPU 桌面端（零 Electron 依赖）",
-                        env!("CARGO_PKG_VERSION")
-                    ),
-                    self.subtle_btn("open-gh", "GitHub 仓库")
+                .gap_1()
+                .child(row_item(
+                    "保存代理自动热重载",
+                    "通过 frpc Admin API 无缝生效，未启动节点自动拉起".into(),
+                    self.toggle_switch("sw-autoreload", self.data.settings.auto_reload)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Err(e) =
-                                open_url_in_browser("https://github.com/THEysh/FRP-Console")
-                            {
-                                this.data.set_banner(false, format!("打开失败: {}", e));
-                                cx.notify();
-                            }
+                            this.data.settings.auto_reload = !this.data.settings.auto_reload;
+                            let _ = save_settings(&this.data.settings);
+                            cx.notify();
                         }))
                         .into_any_element(),
                 ))
-                .child(setting_row(
-                    "版本更新（雨云国内镜像 + GitHub Releases）",
-                    if let Some(ref info) = self.data.update_info {
-                        format!(
-                            "发现新版本 v{}（来源：{}）",
-                            info.latest_version, info.source
-                        )
-                    } else if !self.data.update_checked_msg.is_empty() {
-                        self.data.update_checked_msg.clone()
-                    } else {
-                        "优先通过雨云对象存储国内加速检测，失败自动降级 GitHub Releases".into()
-                    },
+                .child(row_item(
+                    "启动自动拉起 & 断线重连",
+                    "应用启动自动连上已启用节点，异常退出自动重连".into(),
+                    self.toggle_switch("sw-autoreconn", self.data.settings.auto_reconnect)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.data.settings.auto_reconnect =
+                                !this.data.settings.auto_reconnect;
+                            let _ = save_settings(&this.data.settings);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ))
+                .child(row_item(
+                    "三层探测间隔",
+                    "后台全异步探测本地端口、隧道与公网 DNS/TLS".into(),
                     div()
                         .flex()
-                        .gap_1p5()
-                        .when_some(dl_url, |row, url| {
-                            row.child(self.subtle_btn("open-dl", "前往下载").on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if let Err(e) = open_url_in_browser(&url) {
-                                        this.data.set_banner(false, format!("打开失败: {}", e));
-                                        cx.notify();
-                                    }
-                                },
-                            )))
-                        })
-                        .child(self.accent_btn("check-update", "检查更新").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.check_update_async(cx);
-                            }),
-                        ))
+                        .gap_1()
+                        .children([3u64, 5, 10, 30].into_iter().map(|sec| {
+                            let active = cur_secs == sec;
+                            let b = if active {
+                                self.accent_btn(("poll-sec", sec as usize), format!("{}s", sec))
+                            } else {
+                                self.subtle_btn(("poll-sec", sec as usize), format!("{}s", sec))
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.data.settings.poll_interval_secs = sec;
+                                let _ = save_settings(&this.data.settings);
+                                this.data
+                                    .set_banner(true, format!("后台探测间隔已调整为 {} 秒", sec));
+                                cx.notify();
+                            }))
+                        }))
                         .into_any_element(),
                 ))
                 .into_any_element(),
-        };
+        );
 
+        // 3. 运行环境与路径卡片
+        let card_paths = bento_card(
+            p.emerald,
+            "运行环境与数据路径",
+            "独立配置 · DPAPI 加密",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(p.surface_alt)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child("frpc 可执行文件"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .when_some(frpc_dir, |row, dir| {
+                                            row.child(self.subtle_btn("open-frpc-dir", "打开目录").on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Err(e) = open_dir_in_explorer(&dir) {
+                                                        this.data.set_banner(false, format!("打开失败: {}", e));
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ))
+                                        })
+                                        .child(self.accent_btn("rediscover-frpc", "自动探测").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(found) = discover_frpc_binary() {
+                                                    this.data.settings.frpc_path = found.clone();
+                                                    let _ = save_settings(&this.data.settings);
+                                                    this.data.set_banner(true, format!("已发现 frpc: {}", found));
+                                                } else {
+                                                    this.data.set_banner(
+                                                        false,
+                                                        "未找到 frpc.exe，请放入 resources/frpc/ 目录",
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .overflow_hidden()
+                                .child(frpc_path_str),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(p.surface_alt)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child("v2 独立数据目录"),
+                                )
+                                .child(self.subtle_btn("open-data-dir", "打开目录").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Err(e) = open_dir_in_explorer(&data_path) {
+                                            this.data.set_banner(false, format!("打开失败: {}", e));
+                                            cx.notify();
+                                        }
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .overflow_hidden()
+                                .child(data_path_str),
+                        ),
+                )
+                .into_any_element(),
+        );
+
+        // 4. 关于与版本更新卡片
+        let card_about = bento_card(
+            p.amber,
+            "关于与版本更新",
+            "雨云镜像 + GitHub Releases",
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .size(px(40.0))
+                                        .rounded_lg()
+                                        .bg(rgb(0x0d6efd))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .child(">_"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.text)
+                                                .child(format!(
+                                                    "FRP Console v{}",
+                                                    env!("CARGO_PKG_VERSION")
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child("Rust · GPUI DirectX 11 · 原生托盘 · Job Object"),
+                                        ),
+                                ),
+                        )
+                        .child(self.subtle_btn("open-gh", "GitHub").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Err(e) =
+                                    open_url_in_browser("https://github.com/THEysh/FRP-Console")
+                                {
+                                    this.data.set_banner(false, format!("打开失败: {}", e));
+                                    cx.notify();
+                                }
+                            },
+                        ))),
+                )
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(p.surface_alt)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(if let Some(ref info) = self.data.update_info {
+                                    format!(
+                                        "发现新版本 v{}（来源：{}）",
+                                        info.latest_version, info.source
+                                    )
+                                } else if !self.data.update_checked_msg.is_empty() {
+                                    self.data.update_checked_msg.clone()
+                                } else {
+                                    "优先通过雨云国内镜像检测，失败自动降级 GitHub Releases".into()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1p5()
+                                .when_some(dl_url, |row, url| {
+                                    row.child(self.subtle_btn("open-dl", "前往下载").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Err(e) = open_url_in_browser(&url) {
+                                                this.data
+                                                    .set_banner(false, format!("打开失败: {}", e));
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
+                                })
+                                .child(self.accent_btn("check-update", "检查更新").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.check_update_async(cx);
+                                    }),
+                                )),
+                        ),
+                )
+                .into_any_element(),
+        );
+
+        // 2×2 Bento 卡片网格：一屏完整呈现，告别大面积留白与过度分页
         div()
+            .id("settings-bento-scroll")
             .flex_1()
             .h_full()
+            .overflow_y_scroll()
             .px_4()
             .py_3()
             .flex()
+            .flex_col()
             .gap_3()
-            .overflow_hidden()
-            // 左侧 220px 设置分类栏
             .child(
                 div()
-                    .w(px(220.0))
-                    .flex_shrink_0()
-                    .h_full()
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .children(SettingsSection::ALL.into_iter().map(|sec| {
-                        let active = self.settings_section == sec;
-                        div()
-                            .id(("set-sec", sec as usize))
-                            .p_3()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .border_1()
-                            .when(active, |el| {
-                                el.bg(p.elevated).border_color(p.border_strong)
-                            })
-                            .when(!active, |el| {
-                                el.bg(p.surface)
-                                    .border_color(p.border_subtle)
-                                    .hover(|h| h.bg(p.surface_alt))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings_section = sec;
-                                cx.notify();
-                            }))
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active { p.text } else { p.text_secondary })
-                                    .child(sec.title()),
-                            )
-                            .child(div().text_xs().text_color(p.text_muted).child(sec.desc()))
-                    })),
+                    .gap_3()
+                    .child(card_general)
+                    .child(card_tunnel),
             )
-            // 右侧设置工作区
             .child(
                 div()
-                    .flex_1()
-                    .h_full()
-                    .rounded_lg()
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border)
-                    .p_5()
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .pb_2()
-                            .border_b_1()
-                            .border_color(p.border_subtle)
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text)
-                                    .child(self.settings_section.title()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(self.settings_section.desc()),
-                            ),
-                    )
-                    .child(div().max_w(px(760.0)).child(right_panel)),
+                    .gap_3()
+                    .child(card_paths)
+                    .child(card_about),
             )
     }
 
@@ -4557,6 +5028,37 @@ fn probe_all_in_background(
     out
 }
 
+fn record_health_sample(data: &mut AppData) {
+    let healthy = data
+        .proxies
+        .iter()
+        .filter(|item| matches!(item.health, HealthStatus::Healthy { .. }))
+        .count();
+    let latencies: Vec<u32> = data
+        .proxies
+        .iter()
+        .filter_map(|item| match item.health {
+            HealthStatus::Healthy { latency_ms } => Some(latency_ms),
+            _ => None,
+        })
+        .collect();
+    let avg_ms = if latencies.is_empty() {
+        0
+    } else {
+        latencies.iter().sum::<u32>() / latencies.len() as u32
+    };
+    data.online_history.push(healthy);
+    if data.online_history.len() > 20 {
+        let drop_n = data.online_history.len() - 20;
+        data.online_history.drain(0..drop_n);
+    }
+    data.latency_history.push(avg_ms);
+    if data.latency_history.len() > 20 {
+        let drop_n = data.latency_history.len() - 20;
+        data.latency_history.drain(0..drop_n);
+    }
+}
+
 fn apply_health_results(
     proxies: &mut [ProxyItem],
     results: &HashMap<(String, String), HealthStatus>,
@@ -4586,7 +5088,7 @@ impl Render for FrpConsoleApp {
                         .flex_1()
                         .min_h_0()
                         .px_4()
-                        .pb_3()
+                        .pb_2()
                         .pt_1()
                         .flex()
                         .gap_2p5()
@@ -4596,6 +5098,7 @@ impl Render for FrpConsoleApp {
                             el.child(self.render_proxy_inspector(cx))
                         }),
                 )
+                .child(self.render_activity_strip(cx))
                 .into_any_element(),
             NavTab::Discovery => self.render_discovery_view(cx).into_any_element(),
             NavTab::Server => self.render_server_master_detail(cx).into_any_element(),

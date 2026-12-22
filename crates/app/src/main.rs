@@ -29,10 +29,10 @@ fn main() {
             let force_quit = Arc::new(AtomicBool::new(false));
             let force_quit_close = force_quit.clone();
 
-            let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1100.0), px(700.0)), cx);
             let mut options = TitleBar::window_options();
             options.window_bounds = Some(WindowBounds::Windowed(bounds));
-            options.window_min_size = Some(size(px(980.0), px(640.0)));
+            options.window_min_size = Some(size(px(920.0), px(600.0)));
 
             let weak_app: Arc<std::sync::Mutex<Option<WeakEntity<FrpConsoleApp>>>> =
                 Arc::new(std::sync::Mutex::new(None));
