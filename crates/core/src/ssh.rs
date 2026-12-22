@@ -20,7 +20,15 @@ pub struct SshOutput {
 
 #[derive(Debug, Clone)]
 pub struct RemoteGatewayReport {
+    pub ssh_latency_ms: u32,
+    pub os_info: String,
+    pub frps_installed: bool,
     pub frps_running: bool,
+    pub frps_version: String,
+    pub remote_bind_port: Option<u16>,
+    pub remote_vhost_http_port: Option<u16>,
+    pub remote_auth_token: Option<String>,
+    pub remote_frps_toml: String,
     pub port443_owner: String,
     pub gateway_mode: GatewayMode,
     pub caddy_domains: Vec<String>,
@@ -118,14 +126,73 @@ async fn ssh_exec_async(
     })
 }
 
-/// 单次 SSH RTT 探测服务器 frps 状态、443 占用者与托管 Caddy 已同步域名清单
+/// 生成随机强 Token（20 位免混淆字符，用于裸机部署 frps 时自动填充）
+pub fn generate_random_token(len: usize) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    seed ^= (std::process::id() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let idx = (seed as usize) % ALPHABET.len();
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+/// 从远端 `frps.toml` 文本中解析 `bindPort`、`vhostHTTPPort`、`auth.token`
+pub fn parse_frps_toml_summary(raw: &str) -> (Option<u16>, Option<u16>, Option<String>) {
+    let Ok(val) = toml::from_str::<toml::Value>(raw) else {
+        return (None, None, None);
+    };
+    let bind_port = val
+        .get("bindPort")
+        .and_then(|v| v.as_integer())
+        .and_then(|n| u16::try_from(n).ok());
+    let vhost_http = val
+        .get("vhostHTTPPort")
+        .and_then(|v| v.as_integer())
+        .and_then(|n| u16::try_from(n).ok());
+    let token = val
+        .get("auth")
+        .and_then(|a| a.get("token"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (bind_port, vhost_http, token)
+}
+
+/// 单次 SSH RTT 深度体检：OS/架构、frps 安装/运行/版本、frps.toml 配置回填、443 占用与 Caddy 域名清单
 pub fn inspect_remote_gateway(
     conn: &ServerConnection,
     password: &str,
 ) -> Result<RemoteGatewayReport> {
+    let t0 = std::time::Instant::now();
     let script = r#"
-echo "@@FRPS"
-systemctl is-active frps 2>/dev/null || pgrep -x frps >/dev/null && echo active || echo inactive
+echo "@@OS"
+OS_NAME=$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '"')
+ARCH=$(uname -m 2>/dev/null || echo unknown)
+echo "${OS_NAME:-Linux} · ${ARCH}"
+echo "@@FRPS_BIN"
+FRPS_BIN=$(command -v frps 2>/dev/null || ([ -x /usr/local/bin/frps ] && echo /usr/local/bin/frps) || true)
+if [ -n "$FRPS_BIN" ]; then
+  echo "YES"
+  "$FRPS_BIN" -v 2>/dev/null | head -n1 || true
+else
+  echo "NO"
+fi
+echo "@@FRPS_ACTIVE"
+if systemctl is-active --quiet frps 2>/dev/null || pgrep -x frps >/dev/null 2>&1; then
+  echo "active"
+else
+  echo "inactive"
+fi
 echo "@@PORT443"
 ss -tlnp '( sport = :443 )' 2>/dev/null | tail -n +2 | head -n 3
 echo "@@CADDY_MANAGED"
@@ -135,47 +202,90 @@ if [ -f /etc/caddy/conf.d/frp-console.caddy ]; then
 else
   echo "NO"
 fi
+echo "@@FRPS_TOML"
+if [ -f /etc/frp/frps.toml ]; then
+  cat /etc/frp/frps.toml 2>/dev/null
+fi
 "#;
     let out = ssh_exec(&conn.host, conn.ssh_port, &conn.ssh_user, password, script, 12)?;
+    let ssh_latency_ms = t0.elapsed().as_millis() as u32;
+
     let mut section = "";
+    let mut os_info = String::new();
+    let mut frps_installed = false;
+    let mut frps_version = String::new();
     let mut frps_running = false;
     let mut port443_owner = String::new();
     let mut has_managed = false;
     let mut caddy_domains = Vec::new();
+    let mut frps_toml_lines = Vec::new();
 
-    for line in out.stdout.lines().map(|l| l.trim()) {
-        if line.starts_with("@@") {
-            section = line;
+    for raw_line in out.stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("@@") {
+            section = trimmed;
             continue;
         }
-        if line.is_empty() {
+        if section == "@@FRPS_TOML" {
+            frps_toml_lines.push(raw_line);
+            continue;
+        }
+        if trimmed.is_empty() {
             continue;
         }
         match section {
-            "@@FRPS" => {
-                if line == "active" {
+            "@@OS" => {
+                if os_info.is_empty() {
+                    os_info = trimmed.to_string();
+                }
+            }
+            "@@FRPS_BIN" => {
+                if trimmed == "YES" {
+                    frps_installed = true;
+                } else if trimmed != "NO" && frps_version.is_empty() {
+                    frps_version = trimmed.to_string();
+                }
+            }
+            "@@FRPS_ACTIVE" => {
+                if trimmed == "active" {
                     frps_running = true;
                 }
             }
             "@@PORT443" => {
                 if port443_owner.is_empty() {
-                    port443_owner = line.to_string();
+                    port443_owner = trimmed.to_string();
                 }
             }
             "@@CADDY_MANAGED" => {
-                if line == "YES" {
+                if trimmed == "YES" {
                     has_managed = true;
-                } else if line != "NO" && line.contains('.') {
-                    caddy_domains.push(line.to_ascii_lowercase());
+                } else if trimmed != "NO" && trimmed.contains('.') {
+                    caddy_domains.push(trimmed.to_ascii_lowercase());
                 }
             }
             _ => {}
         }
     }
 
+    let remote_frps_toml = frps_toml_lines.join("\n").trim().to_string();
+    let (remote_bind_port, remote_vhost_http_port, remote_auth_token) =
+        parse_frps_toml_summary(&remote_frps_toml);
     let gateway_mode = classify_gateway(&port443_owner, has_managed);
+
     Ok(RemoteGatewayReport {
+        ssh_latency_ms,
+        os_info: if os_info.is_empty() {
+            "Linux".into()
+        } else {
+            os_info
+        },
+        frps_installed,
         frps_running,
+        frps_version,
+        remote_bind_port,
+        remote_vhost_http_port,
+        remote_auth_token,
+        remote_frps_toml,
         port443_owner,
         gateway_mode,
         caddy_domains,
@@ -592,5 +702,16 @@ mod tests {
         assert!(t.contains("bindPort = 7000"));
         assert!(t.contains("vhostHTTPPort = 8080"));
         assert!(t.contains("auth.token = \"my-secret\""));
+        let (bp, vp, tok) = parse_frps_toml_summary(&t);
+        assert_eq!(bp, Some(7000));
+        assert_eq!(vp, Some(8080));
+        assert_eq!(tok.as_deref(), Some("my-secret"));
+    }
+
+    #[test]
+    fn random_token_has_expected_length() {
+        let tok = generate_random_token(20);
+        assert_eq!(tok.len(), 20);
+        assert!(tok.chars().all(|c| c.is_ascii_alphanumeric()));
     }
 }

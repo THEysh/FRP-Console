@@ -7,6 +7,7 @@ use frp_core::{
     discovery::scan_listening_ports,
     logs::read_frpc_log_tail,
     settings::{load_settings, next_admin_port, save_settings, save_ssh_secret},
+    ssh::{RemoteGatewayReport, generate_random_token},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,8 @@ pub struct AppData {
     pub status_banner: Option<(bool, String)>,
     pub update_info: Option<UpdateInfo>,
     pub update_checked_msg: String,
+    pub server_reports: HashMap<String, RemoteGatewayReport>,
+    pub server_errors: HashMap<String, String>,
 }
 
 impl AppData {
@@ -81,6 +84,8 @@ impl AppData {
             status_banner: None,
             update_info: None,
             update_checked_msg: String::new(),
+            server_reports: HashMap::new(),
+            server_errors: HashMap::new(),
         };
         if this.settings.frpc_path.is_empty() {
             this.push_log("[提示] 未自动发现 frpc.exe，请在设置中配置或放入 resources/frpc/frpc.exe");
@@ -142,7 +147,7 @@ impl AppData {
         &mut self,
         mut conn: ServerConnection,
         ssh_password: Option<String>,
-    ) {
+    ) -> String {
         if conn.id.trim().is_empty() {
             let idx = self.settings.connections.len() + 1;
             conn.id = format!("c-{}", idx);
@@ -161,23 +166,94 @@ impl AppData {
         }
         if let Some(pw) = ssh_password
             && !pw.is_empty()
-                && let Err(e) = save_ssh_secret(&cid, &pw) {
-                    self.set_banner(false, format!("保存 SSH 凭据失败: {}", e));
-                }
+            && let Err(e) = save_ssh_secret(&cid, &pw)
+        {
+            self.set_banner(false, format!("保存 SSH 凭据失败: {}", e));
+        }
         let proxies = self.proxies_by_conn.entry(cid.clone()).or_default().clone();
         if let Err(e) = save_connection_config(&conn, &proxies) {
             self.set_banner(false, format!("写入 frpc.toml 失败: {}", e));
-            return;
+            return cid;
         }
         if let Err(e) = save_settings(&self.settings) {
             self.set_banner(false, format!("保存设置失败: {}", e));
-            return;
+            return cid;
         }
         if self.selected_log_conn.is_none() {
-            self.selected_log_conn = Some(cid);
+            self.selected_log_conn = Some(cid.clone());
         }
         self.rebuild_proxy_items();
         self.set_banner(true, format!("已保存服务器节点「{}」", conn.name));
+        cid
+    }
+
+    /// 将单次 RTT 深度体检结果应用到服务器档案（自动回填 frps.toml 端口与 Token，告别手工抄写）
+    pub fn apply_remote_report(&mut self, conn_id: &str, rep: RemoteGatewayReport) -> String {
+        let mut backfilled = Vec::new();
+        if let Some(c) = self
+            .settings
+            .connections
+            .iter_mut()
+            .find(|x| x.id == conn_id)
+        {
+            c.gateway_mode = rep.gateway_mode.clone();
+            if rep.gateway_mode == GatewayMode::ManagedCaddy {
+                c.set_caddy_synced_domains(rep.caddy_domains.clone());
+            }
+            if let Some(bp) = rep.remote_bind_port
+                && bp > 0
+                && c.frp_port != bp
+            {
+                c.frp_port = bp;
+                backfilled.push(format!("bindPort={}", bp));
+            }
+            if let Some(vp) = rep.remote_vhost_http_port
+                && vp > 0
+                && c.vhost_http_port != vp
+            {
+                c.vhost_http_port = vp;
+                backfilled.push(format!("vhostHTTP={}", vp));
+            }
+            if let Some(ref tok) = rep.remote_auth_token
+                && !tok.is_empty()
+                && c.auth_token != *tok
+            {
+                c.auth_token = tok.clone();
+                backfilled.push("auth.token".to_string());
+            } else if !rep.frps_installed && c.auth_token.trim().is_empty() {
+                c.auth_token = generate_random_token(20);
+                backfilled.push("已自动生成强 Token".to_string());
+            }
+            let conn_snap = c.clone();
+            let list = self
+                .proxies_by_conn
+                .get(conn_id)
+                .cloned()
+                .unwrap_or_default();
+            let _ = save_connection_config(&conn_snap, &list);
+        }
+        let _ = save_settings(&self.settings);
+        self.server_errors.remove(conn_id);
+        let summary = format!(
+            "体检完成（{}ms）· frps {} · 网关 {}{}",
+            rep.ssh_latency_ms,
+            if !rep.frps_installed {
+                "未安装"
+            } else if rep.frps_running {
+                "运行中"
+            } else {
+                "未启动"
+            },
+            rep.gateway_mode.label(),
+            if backfilled.is_empty() {
+                String::new()
+            } else {
+                format!(" · 已自动同步 {}", backfilled.join(" / "))
+            }
+        );
+        self.server_reports.insert(conn_id.to_string(), rep);
+        self.rebuild_proxy_items();
+        summary
     }
 
     pub fn delete_connection(&mut self, conn_id: &str) {
