@@ -15,41 +15,38 @@
 [![Rust](https://img.shields.io/badge/Rust-GPUI%20Native-f97316?style=flat-square)](#架构与技术栈)
 [![License](https://img.shields.io/github/license/THEysh/FRP-Console?style=flat-square)](LICENSE)
 
-[核心特性](#核心特性) · [界面预览](#界面预览) · [性能对比](#为什么重构为-v2) · [下载与安装](#下载与安装) · [快速上手](#快速上手) · [从源码构建](#从源码构建)
+[核心优势](#核心优势) · [功能特性](#功能特性) · [界面预览](#界面预览) · [下载与安装](#下载与安装) · [快速上手](#快速上手) · [从源码构建](#从源码构建)
 
 <br />
 
-<img src="docs/screenshots/proxies-dark.png" width="960" alt="FRP Console v2 主界面（深色模式）" />
+<img src="docs/screenshots/proxies-dark.png" width="960" alt="FRP Console 主界面（深色模式）" />
 
 </div>
 
 ---
 
-## 为什么重构为 v2？
+## 核心优势
 
-FRP Console v2 彻底放弃了 Electron / Chromium，使用 **纯 Rust + GPUI（GPU 原生渲染）** 从零重写，砍掉冗余功能，专注「**丝滑、省内存、零侵入、排障一眼定位**」：
-
-| 对比维度 | v1（Electron，已归档至 `v1-electron`） | v2（Rust + GPUI，当前 `main`） |
-| :--- | :--- | :--- |
-| **常驻内存** | ~400+ MB（4 个 Chromium 进程） | **~62 MB**（单进程原生渲染） |
-| **渲染引擎** | HTML / CSS / Chromium | **DirectX 11 / Metal / Vulkan GPU 原生渲染** |
-| **二进制体积** | ~180 MB 安装包 | **~29 MB** 单可执行文件（内置官方 `frpc`） |
-| **子进程防泄漏** | 异常退出易残留孤儿 `frpc` 占端口 | **Windows Job Object 内核级绑定**，随主进程自动回收 |
-| **远程运维** | 依赖外部 SSH 工具链 | **纯 Rust `russh`**，单次 RTT 完成体检、部署与 Caddy 同步 |
+| 特性 | 设计实现 |
+| :--- | :--- |
+| **极致轻量与低占用** | 纯 Rust 原生编译，单文件约 **29 MB**，常驻内存仅 **~62 MB**，长期后台挂机几乎零负担 |
+| **原生 GPU 渲染** | 基于 GPUI 框架直连 **DirectX 11 / Metal / Vulkan**，高刷丝滑交互，深浅双色自适应 |
+| **内核级进程守护** | 每条服务器节点独立 `frpc` 进程托管，Windows 下绑定 **Job Object**，主进程退出自动清理子进程，彻底杜绝孤儿进程占端口 |
+| **零侵入远程运维** | 内置纯 Rust `russh` 引擎，单次 RTT 完成服务器体检、`frps` 部署与 Caddy HTTPS 同步，绝不篡改已有 Nginx / 宝塔 / 1Panel 配置 |
 
 ---
 
-## 核心特性
+## 功能特性
 
-- **多服务器独立 `frpc` 托管**：每台服务器独立配置目录、独立 `frpc` 进程与 Admin API 端口，支持热重载、启动自动拉起、异常退出自动重连与错误透出。
-- **三层实时健康探测 & DNS A 记录核对**：后台全异步持续探测 **本机服务端口 → FRP 隧道注册状态 → 公网 DNS/TLS 可达性**；创建域名代理时支持弹窗内一键检测 DNS 是否已正确指向目标服务器 IP。
-- **内核级实时流量与活跃连接监控**：直接通过操作系统内核 I/O 计数器（Windows `OtherTransferCount` / Linux `/proc/<pid>/io`）零开销采集实时隧道速率（`B/s · KB/s · MB/s`）、会话累计流量与每条代理的活跃 TCP 连接数。
-- **纯 Rust SSH 一键部署与三档零侵入网关**：
-  - **Caddy 自动 HTTPS**：80/443 空闲时一键安装配置 Caddy，保存代理后自动同步域名并签发 Let's Encrypt 证书。
-  - **外部网关共存**：检测到 1Panel / 宝塔 / 宿主机 Nginx 占着 443 时**绝不篡改原配置**，一键复制标准 Nginx 反代配置片段。
-  - **端口直连（TCP / UDP）**：无需域名与备案，直接通过 `服务器IP:远端端口` 访问本地 Web / SSH / RDP / 游戏服。
+- **多服务器独立 `frpc` 托管**：每台服务器独立配置目录、独立 `frpc` 进程与 Admin API 端口，支持配置热重载、启动自动拉起、异常退出自动重连与精准错误提示。
+- **三层实时健康探测 & DNS A 记录核对**：后台全异步持续探测 **本机服务端口 → FRP 隧道注册状态 → 公网 DNS / TLS 可达性**；创建域名代理时支持弹窗内一键检测 DNS 是否已正确指向目标服务器 IP。
+- **内核级实时流量与活跃连接监控**：直接读取系统内核 I/O 计数器（Windows `OtherTransferCount` / Linux `/proc/<pid>/io`），零开销展示实时隧道吞吐量（`B/s · KB/s · MB/s`）、会话累计流量与每条代理的活跃 TCP 连接数。
+- **三档零侵入公网入口策略**：
+  - **Caddy 自动 HTTPS**：80/443 空闲时一键安装并托管 Caddy，保存代理后自动同步域名并签发 Let's Encrypt 证书。
+  - **外部网关共存**：检测到 443 已被宿主机 Nginx / 1Panel / 宝塔占用时保持零侵入，一键复制标准 Nginx 反代配置片段。
+  - **端口直连（TCP / UDP）**：无需域名与备案，直接通过 `服务器IP:远端端口` 暴露本地 Web / SSH / RDP / 游戏服。
 - **跨平台本机服务发现**：自动扫描本机 TCP 监听端口（Windows `netstat` / macOS `lsof` / Linux `ss`），智能过滤系统临时高端口并按「Web / 应用、数据库、远程访问」分类，一键发布为穿透代理。
-- **原生桌面体验**：Argus 风格深浅双色主题、2×2 Bento 设置页、关闭窗口最小化到系统托盘静默挂机、Windows DPAPI 凭据加密、国内镜像 + GitHub Releases 应用内一键更新。
+- **开箱即用的桌面体验**：2×2 Bento 一屏设置页、关闭窗口最小化到系统托盘静默挂机、Windows DPAPI 凭据加密、国内镜像 + GitHub Releases 应用内一键更新。
 
 ---
 
@@ -147,15 +144,13 @@ FRP-Console/
 │   └── app/                  # GPUI 原生桌面壳体
 │       ├── main.rs           # 窗口生命周期 / 图标绑定 / 最小化托盘
 │       ├── state.rs          # 应用状态 / 自动重连 / 实时流量与延迟采样
-│       ├── palette.rs        # Argus 风格深浅双色 4 级设计令牌
+│       ├── palette.rs        # 深浅双色 4 级设计令牌
 │       ├── tray.rs           # 原生系统托盘菜单
 │       └── shell/            # 模块化页面视图（proxies / server / discovery / logs / settings / modals / tasks）
 ├── build/                    # Windows NSIS 安装脚本与多尺寸图标
 ├── assets/                   # 应用品牌图标
-└── docs/                     # 架构文档与界面截图
+└── docs/                     # 文档与界面截图
 ```
-
-更多重构细节与 v1 废弃清单见 [docs/V2-ARCHITECTURE.md](docs/V2-ARCHITECTURE.md)。若需查阅旧版 Electron 源码，请切换至 [`v1-electron`](https://github.com/THEysh/FRP-Console/tree/v1-electron) 分支。
 
 ---
 
