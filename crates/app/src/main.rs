@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod palette;
 mod shell;
 mod state;
 
 use gpui_kit::{
-    component::{Root, Theme, ThemeMode},
+    component::{Root, Theme, ThemeMode, TitleBar},
     *,
 };
 use shell::FrpConsoleApp;
@@ -16,17 +17,10 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
-            let bounds = Bounds::centered(None, size(px(1240.0), px(800.0)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.0), px(640.0))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("FRP 控制台 v2".into()),
-                    appears_transparent: false,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+            let mut options = TitleBar::window_options();
+            options.window_bounds = Some(WindowBounds::Windowed(bounds));
+            options.window_min_size = Some(size(px(980.0), px(640.0)));
 
             gpui_kit::open_window(options, cx, |window, cx| {
                 let app_view = cx.new(|cx| FrpConsoleApp::new(window, cx));

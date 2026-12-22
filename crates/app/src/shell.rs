@@ -1,7 +1,7 @@
 use frp_core::{CaddySyncState, GatewayMode, HealthStatus, ProxyItem};
 use gpui_kit::{
     component::{
-        ActiveTheme, Sizable, Theme, ThemeMode,
+        Sizable, Theme, ThemeMode, TitleBar,
         button::{Button, ButtonVariants},
         input::{Input, InputState},
     },
@@ -9,11 +9,14 @@ use gpui_kit::{
     *,
 };
 
+use crate::palette::Palette;
 use crate::state::{AppData, NavTab};
 
 pub struct FrpConsoleApp {
     tab: NavTab,
     dark_mode: bool,
+    show_inspector: bool,
+    selected_proxy_idx: Option<usize>,
     data: AppData,
     search_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
@@ -22,341 +25,400 @@ pub struct FrpConsoleApp {
 impl FrpConsoleApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索代理名称、域名或本地端口（支持中文输入法验证）…")
+            InputState::new(window, cx).placeholder("搜索代理名称、域名、端口或服务器…")
         });
         let sub = cx.observe(&search_input, |_, _, cx| cx.notify());
 
         Self {
             tab: NavTab::Proxies,
             dark_mode: true,
+            show_inspector: true,
+            selected_proxy_idx: Some(1), // 默认选中待同步的 jellyfin，方便直观看到右侧详情抽屉
             data: AppData::demo(),
             search_input,
             _subscriptions: vec![sub],
         }
     }
 
+    fn palette(&self) -> Palette {
+        Palette::for_mode(self.dark_mode)
+    }
+
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dark_mode = !self.dark_mode;
-        let mode = if self.dark_mode {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
-        Theme::change(mode, Some(window), cx);
+        Theme::change(
+            if self.dark_mode {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            Some(window),
+            cx,
+        );
         cx.notify();
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let bg = theme.sidebar;
-        let border = theme.sidebar_border;
-        let fg = theme.sidebar_foreground;
-        let muted = theme.muted_foreground;
-        let active_bg = theme.sidebar_accent;
-        let active_fg = theme.sidebar_accent_foreground;
-
-        let online_conns = self
-            .data
-            .connections
-            .iter()
-            .filter(|c| c.tunnel_running)
-            .count();
-
-        div()
-            .w(px(224.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(bg)
-            .border_r_1()
-            .border_color(border)
-            .p_3()
-            .gap_3()
+    /// 顶部无边框自定义 TitleBar（Argus 风格：左品牌 + 中全局搜索 + 右快捷控制与原生窗口按钮）
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        TitleBar::new()
+            .bg(p.canvas)
+            .border_b_1()
+            .border_color(p.border_subtle)
             .child(
-                // 顶部品牌区
-                div()
-                    .px_2()
-                    .py_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(fg)
-                                    .child("FRP 控制台"),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(active_bg)
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(active_fg)
-                                    .child("v2 GPUI"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Rust 原生 GPU 桌面端"),
-                    ),
-            )
-            .child(
-                // 导航菜单
                 div()
                     .flex_1()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_between()
+                    .pr_2()
+                    .child(
+                        // 左侧品牌标志
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .size(px(18.0))
+                                    .rounded_md()
+                                    .bg(p.cyan.opacity(0.18))
+                                    .border_1()
+                                    .border_color(p.cyan.opacity(0.45))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.cyan)
+                                    .child("F"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("FRP Console"),
+                            ),
+                    )
+                    .child(
+                        // 居中搜索框
+                        div()
+                            .w(px(340.0))
+                            .child(Input::new(&self.search_input).small()),
+                    )
+                    .child(
+                        // 右侧主题切换
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("tb-theme")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if self.dark_mode { "浅色" } else { "深色" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_theme(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    /// 顶部横向导航 Tab 栏（Argus 风格：底边高亮线 + 右侧动作工具组）
+    fn render_nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let pending_count = self.data.pending_caddy_proxies().len();
+
+        div()
+            .h(px(40.0))
+            .px_4()
+            .bg(p.canvas)
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .h_full()
+                    .flex()
+                    .items_center()
                     .gap_1()
                     .children(NavTab::ALL.into_iter().map(|tab| {
-                        let selected = self.tab == tab;
-                        let pending_badge = if tab == NavTab::Proxies {
-                            self.data.pending_caddy_proxies().len()
-                        } else {
-                            0
-                        };
-
+                        let active = self.tab == tab;
+                        let show_dot = tab == NavTab::Proxies && pending_count > 0;
                         div()
-                            .id(("nav", tab as usize))
+                            .id(("top-tab", tab as usize))
+                            .h_full()
                             .px_3()
-                            .py_2()
-                            .rounded_md()
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .gap_1p5()
                             .text_sm()
-                            .when(selected, |el| {
-                                el.bg(active_bg)
-                                    .text_color(active_fg)
+                            .border_b_2()
+                            .when(active, |el| {
+                                el.border_color(p.cyan)
+                                    .text_color(p.text)
                                     .font_weight(FontWeight::SEMIBOLD)
                             })
-                            .when(!selected, |el| {
-                                el.text_color(fg).hover(|h| h.bg(active_bg.opacity(0.5)))
+                            .when(!active, |el| {
+                                el.border_color(transparent_black())
+                                    .text_color(p.text_muted)
+                                    .hover(|h| h.text_color(p.text_secondary))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.tab = tab;
                                 cx.notify();
                             }))
                             .child(tab.title())
-                            .when(pending_badge > 0, |el| {
+                            .when(show_dot, |el| {
                                 el.child(
                                     div()
-                                        .px_1p5()
-                                        .py_0p5()
+                                        .size(px(6.0))
                                         .rounded_full()
-                                        .bg(hsla(38.0 / 360.0, 0.92, 0.50, 0.20))
-                                        .text_color(hsla(38.0 / 360.0, 0.95, 0.62, 1.0))
-                                        .text_xs()
-                                        .child(format!("{}", pending_badge)),
+                                        .bg(p.amber),
                                 )
                             })
                     })),
             )
             .child(
-                // 底部运行状态 + 主题切换
                 div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(border)
                     .flex()
-                    .flex_col()
-                    .gap_2()
+                    .items_center()
+                    .gap_1p5()
+                    .when(pending_count > 0, |el| {
+                        el.child(
+                            Button::new("nav-sync-caddy")
+                                .primary()
+                                .xsmall()
+                                .label(format!("同步 Caddy ({})", pending_count))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.data.sync_all_pending_caddy();
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
-                        div()
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!(
-                                "隧道节点：{}/{} 在线",
-                                online_conns,
-                                self.data.connections.len()
-                            )),
-                    )
-                    .child(
-                        Button::new("toggle-theme")
+                        Button::new("toggle-inspector")
                             .ghost()
-                            .small()
-                            .w_full()
-                            .label(if self.dark_mode {
-                                "切换浅色主题"
+                            .xsmall()
+                            .label(if self.show_inspector {
+                                "收起详情"
                             } else {
-                                "切换深色主题"
+                                "展开详情"
                             })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_theme(window, cx);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_inspector = !this.show_inspector;
+                                cx.notify();
                             })),
                     ),
             )
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .px_6()
-            .py_4()
-            .border_b_1()
-            .border_color(theme.border)
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.foreground)
-                            .child(self.tab.title()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(self.tab.subtitle()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .bg(theme.secondary)
-                            .text_xs()
-                            .text_color(theme.secondary_foreground)
-                            .child("Phase 1 · GPUI 原型验证"),
-                    ),
-            )
-    }
-
-    fn render_overview(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let total_proxies = self.data.proxies.len();
+    /// Argus 风格顶部指标卡片带（带彩色圆点、大字号等宽指标与底部极细进度/光晕条）
+    fn render_metric_strip(&self) -> impl IntoElement {
+        let p = self.palette();
+        let total = self.data.proxies.len();
         let healthy = self
             .data
             .proxies
             .iter()
-            .filter(|p| matches!(p.health, HealthStatus::Healthy { .. }))
+            .filter(|item| matches!(item.health, HealthStatus::Healthy { .. }))
             .count();
-        let pending_caddy = self.data.pending_caddy_proxies().len();
-        let total_conns = self.data.connections.len();
+        let online_nodes = self
+            .data
+            .connections
+            .iter()
+            .filter(|c| c.tunnel_running)
+            .count();
+        let total_nodes = self.data.connections.len();
+        let pending = self.data.pending_caddy_proxies().len();
+        let latencies: Vec<u32> = self
+            .data
+            .proxies
+            .iter()
+            .filter_map(|item| match item.health {
+                HealthStatus::Healthy { latency_ms } => Some(latency_ms),
+                _ => None,
+            })
+            .collect();
+        let avg_ms = if latencies.is_empty() {
+            0
+        } else {
+            latencies.iter().sum::<u32>() / latencies.len() as u32
+        };
 
-        let stat_card = |label: &'static str, value: String, hint: &'static str| {
+        let kpi_card = |dot_color: Hsla,
+                        title: &'static str,
+                        right_meta: String,
+                        main_val: String,
+                        unit: &'static str,
+                        sub: String,
+                        ratio: f32| {
             div()
                 .flex_1()
-                .p_4()
+                .p_3p5()
                 .rounded_lg()
-                .bg(theme.secondary.opacity(0.45))
+                .bg(p.surface)
                 .border_1()
-                .border_color(theme.border)
+                .border_color(p.border)
                 .flex()
                 .flex_col()
-                .gap_1()
-                .child(div().text_xs().text_color(theme.muted_foreground).child(label))
+                .gap_2()
                 .child(
                     div()
-                        .text_2xl()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.foreground)
-                        .child(value),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(title),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(right_meta)),
                 )
-                .child(div().text_xs().text_color(theme.muted_foreground).child(hint))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(main_val),
+                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(unit)),
+                )
+                .child(div().text_xs().text_color(p.text_muted).child(sub))
+                .child(
+                    // 底部极细趋势指示条
+                    div()
+                        .h(px(2.5))
+                        .w_full()
+                        .rounded_full()
+                        .bg(p.elevated)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(ratio.clamp(0.08, 1.0)))
+                                .bg(dot_color),
+                        ),
+                )
         };
 
         div()
+            .px_4()
+            .pt_3()
+            .pb_2()
             .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(stat_card("代理总数", total_proxies.to_string(), "跨所有服务器连接"))
-                    .child(stat_card("三层连通", healthy.to_string(), "本地 → 隧道 → 公网"))
-                    .child(stat_card("待同步 Caddy", pending_caddy.to_string(), "支持代理页一键同步"))
-                    .child(stat_card("服务器节点", total_conns.to_string(), "独立 frpc 进程管理")),
-            )
-            .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary.opacity(0.25))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("v2 精简架构进度"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("• Phase 1（已完成）：Rust Workspace + gpui-kit 1.1 桌面骨架、深浅色主题、中文输入法与代理交互闭环"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("• Phase 2（下一阶段）：真实 frpc 进程守护、配置读写、本机端口扫描与实时日志"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("• Phase 3：russh 单次 RTT 运维、frps 秒装、Caddy 自动 HTTPS 与三层并发健康检查"),
-                    ),
-            )
+            .gap_2p5()
+            .child(kpi_card(
+                p.cyan,
+                "在线代理",
+                format!("共 {} 条", total),
+                format!("{}", healthy),
+                "正常",
+                format!(
+                    "HTTP {} · TCP {}",
+                    self.data
+                        .proxies
+                        .iter()
+                        .filter(|x| matches!(x.proxy_type, frp_core::ProxyType::Http | frp_core::ProxyType::Https))
+                        .count(),
+                    self.data
+                        .proxies
+                        .iter()
+                        .filter(|x| matches!(x.proxy_type, frp_core::ProxyType::Tcp))
+                        .count()
+                ),
+                if total == 0 {
+                    0.0
+                } else {
+                    healthy as f32 / total as f32
+                },
+            ))
+            .child(kpi_card(
+                p.violet,
+                "隧道节点",
+                "多连接并发".into(),
+                format!("{}/{}", online_nodes, total_nodes),
+                "在线",
+                self.data
+                    .connections
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                if total_nodes == 0 {
+                    0.0
+                } else {
+                    online_nodes as f32 / total_nodes as f32
+                },
+            ))
+            .child(kpi_card(
+                if pending > 0 { p.amber } else { p.emerald },
+                "Caddy 同步",
+                "80/443 HTTPS".into(),
+                if pending > 0 {
+                    format!("{}", pending)
+                } else {
+                    "就绪".into()
+                },
+                if pending > 0 { "待同步" } else { "全部同步" },
+                if pending > 0 {
+                    "点击顶部或右侧立即同步".into()
+                } else {
+                    "自动签发与续期证书".into()
+                },
+                if pending > 0 { 0.45 } else { 1.0 },
+            ))
+            .child(kpi_card(
+                p.emerald,
+                "三层延迟",
+                "自动探测".into(),
+                format!("{}", avg_ms),
+                "ms",
+                "本机端口 → 隧道 → 公网".into(),
+                0.72,
+            ))
     }
 
-    fn render_proxies(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let secondary = cx.theme().secondary;
+    /// 主代理表格（高密度行 + 热度色块状态徽标 + 行选中联动右侧抽屉）
+    fn render_proxies_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let query = self.search_input.read(cx).value().trim().to_lowercase();
-        let pending = self.data.pending_caddy_proxies();
-        let pending_domains: Vec<String> = pending
+        let pending_domains: Vec<String> = self
+            .data
+            .pending_caddy_proxies()
             .iter()
-            .flat_map(|p| match &p.caddy_sync {
+            .flat_map(|item| match &item.caddy_sync {
                 CaddySyncState::Pending { missing_domains } => missing_domains.clone(),
                 _ => vec![],
             })
             .collect();
 
-        let filtered: Vec<&ProxyItem> = self
+        let filtered: Vec<(usize, &ProxyItem)> = self
             .data
             .proxies
             .iter()
-            .filter(|p| {
+            .enumerate()
+            .filter(|(_, item)| {
                 if let Some(ref cid) = self.data.active_conn_filter {
-                    if &p.connection_id != cid {
+                    if &item.connection_id != cid {
                         return false;
                     }
                 }
@@ -365,7 +427,11 @@ impl FrpConsoleApp {
                 }
                 let hay = format!(
                     "{} {} {} {} {}",
-                    p.name, p.connection_name, p.local_port, p.public_address, p.server_host
+                    item.name,
+                    item.connection_name,
+                    item.local_port,
+                    item.public_address,
+                    item.server_host
                 )
                 .to_lowercase();
                 hay.contains(&query)
@@ -373,73 +439,63 @@ impl FrpConsoleApp {
             .collect();
 
         div()
+            .flex_1()
+            .h_full()
+            .rounded_lg()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap_4()
-            // 顶部待同步到 Caddy 显式横幅
-            .when(!pending_domains.is_empty(), |el| {
-                el.child(
-                    div()
-                        .p_3p5()
-                        .rounded_lg()
-                        .bg(hsla(38.0 / 360.0, 0.90, 0.50, 0.12))
-                        .border_1()
-                        .border_color(hsla(38.0 / 360.0, 0.90, 0.50, 0.38))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(hsla(38.0 / 360.0, 0.95, 0.65, 1.0))
-                                        .child("有域名尚未同步到服务器 Caddy（HTTPS 握手会失败）"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(fg.opacity(0.85))
-                                        .child(format!(
-                                            "待同步域名：{} · 点击右侧按钮即可写入 Caddyfile 并自动申请证书",
-                                            pending_domains.join("、")
-                                        )),
-                                ),
-                        )
-                        .child(
-                            Button::new("sync-caddy-now")
-                                .primary()
-                                .small()
-                                .label("立即同步到 Caddy")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.data.sync_all_pending_caddy();
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            // 搜索栏 + 连接筛选芯片
+            // 表格工具条（计数 + 节点筛选芯片）
             .child(
                 div()
+                    .px_3p5()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(p.border_subtle)
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .child(div().w(px(360.0)).child(Input::new(&self.search_input)))
+                    .justify_between()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
-                                Button::new("filter-all")
-                                    .small()
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(format!("{} 条代理", filtered.len())),
+                            )
+                            .when(!pending_domains.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(p.amber.opacity(0.14))
+                                        .text_color(p.amber)
+                                        .text_xs()
+                                        .child(format!(
+                                            "待同步 Caddy：{}",
+                                            pending_domains.join("、")
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("f-all")
+                                    .xsmall()
                                     .ghost()
-                                    .label(format!("全部 ({})", self.data.proxies.len()))
+                                    .label("全部")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.data.active_conn_filter = None;
                                         cx.notify();
@@ -448,8 +504,8 @@ impl FrpConsoleApp {
                             .children(self.data.connections.iter().enumerate().map(|(idx, c)| {
                                 let cid = c.id.clone();
                                 let active = self.data.active_conn_filter.as_deref() == Some(&c.id);
-                                let mut btn = Button::new(("filter-conn", idx))
-                                    .small()
+                                let mut btn = Button::new(("f-conn", idx))
+                                    .xsmall()
                                     .label(c.name.clone());
                                 btn = if active { btn.primary() } else { btn.ghost() };
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -459,171 +515,310 @@ impl FrpConsoleApp {
                             })),
                     ),
             )
-            // 代理列表卡片
+            // 列头
             .child(
                 div()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .overflow_hidden()
+                    .px_3p5()
+                    .py_1p5()
+                    .bg(p.surface_alt)
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(div().w(px(150.0)).child("名称"))
+                    .child(div().w(px(130.0)).child("节点"))
+                    .child(div().w(px(135.0)).child("本地端口"))
+                    .child(div().flex_1().child("公网地址"))
+                    .child(div().w(px(136.0)).text_right().child("状态")),
+            )
+            // 数据行
+            .child(
+                div()
+                    .flex_1()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .px_4()
-                            .py_2p5()
-                            .bg(secondary.opacity(0.55))
-                            .border_b_1()
-                            .border_color(border)
-                            .flex()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(muted)
-                            .child(div().w(px(160.0)).child("名称 / 协议"))
-                            .child(div().w(px(160.0)).child("服务器"))
-                            .child(div().w(px(170.0)).child("本地服务"))
-                            .child(div().flex_1().child("公网地址"))
-                            .child(div().w(px(170.0)).child("状态")),
-                    )
-                    .children(filtered.into_iter().map(|p| {
-                        let is_pending = matches!(p.caddy_sync, CaddySyncState::Pending { .. });
-                        let (badge_text, badge_bg, badge_fg) = if is_pending {
-                            (
-                                "待同步到 Caddy".to_string(),
-                                hsla(38.0 / 360.0, 0.90, 0.50, 0.18),
-                                hsla(38.0 / 360.0, 0.95, 0.65, 1.0),
-                            )
+                    .children(filtered.into_iter().map(|(orig_idx, item)| {
+                        let selected = self.selected_proxy_idx == Some(orig_idx);
+                        let is_pending = matches!(item.caddy_sync, CaddySyncState::Pending { .. });
+                        let (status_text, cell_bg, cell_fg) = if is_pending {
+                            ("待同步 Caddy".to_string(), p.amber.opacity(0.16), p.amber)
                         } else {
-                            match &p.health {
+                            match &item.health {
                                 HealthStatus::Healthy { latency_ms } => (
-                                    format!("在线 · {}ms", latency_ms),
-                                    hsla(142.0 / 360.0, 0.72, 0.45, 0.18),
-                                    hsla(142.0 / 360.0, 0.78, 0.60, 1.0),
+                                    format!("{} ms", latency_ms),
+                                    p.emerald.opacity(0.14),
+                                    p.emerald,
                                 ),
-                                HealthStatus::Warning(msg) => (
-                                    msg.clone(),
-                                    hsla(38.0 / 360.0, 0.90, 0.50, 0.18),
-                                    hsla(38.0 / 360.0, 0.95, 0.65, 1.0),
-                                ),
-                                HealthStatus::Unhealthy(msg) => (
-                                    msg.clone(),
-                                    hsla(0.0, 0.80, 0.55, 0.18),
-                                    hsla(0.0, 0.85, 0.68, 1.0),
-                                ),
-                                HealthStatus::Unchecked => (
-                                    "待检测".to_string(),
-                                    secondary,
-                                    muted,
-                                ),
+                                HealthStatus::Warning(m) => {
+                                    (m.clone(), p.amber.opacity(0.16), p.amber)
+                                }
+                                HealthStatus::Unhealthy(m) => {
+                                    (m.clone(), p.rose.opacity(0.16), p.rose)
+                                }
+                                HealthStatus::Unchecked => {
+                                    ("待检测".to_string(), p.elevated, p.text_muted)
+                                }
                             }
                         };
 
                         div()
-                            .px_4()
-                            .py_3()
+                            .id(("proxy-row", orig_idx))
+                            .h(px(38.0))
+                            .px_3p5()
                             .border_b_1()
-                            .border_color(border.opacity(0.6))
+                            .border_color(p.border_subtle)
+                            .cursor_pointer()
                             .flex()
                             .items_center()
-                            .text_sm()
-                            .hover(|h| h.bg(secondary.opacity(0.28)))
+                            .text_xs()
+                            .when(selected, |el| el.bg(p.elevated))
+                            .when(!selected, |el| el.hover(|h| h.bg(p.hover.opacity(0.6))))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_proxy_idx = Some(orig_idx);
+                                this.show_inspector = true;
+                                cx.notify();
+                            }))
                             .child(
                                 div()
-                                    .w(px(160.0))
+                                    .w(px(150.0))
                                     .flex()
                                     .items_center()
                                     .gap_2()
                                     .child(
                                         div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(fg)
-                                            .child(p.name.clone()),
+                                            .size(px(6.0))
+                                            .rounded_full()
+                                            .bg(cell_fg),
                                     )
                                     .child(
                                         div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(secondary)
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(p.proxy_type.badge_text()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(160.0))
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().text_color(fg).child(p.connection_name.clone()))
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child(item.name.clone()),
+                                    )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(p.server_host.clone()),
+                                            .px_1()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(p.elevated)
+                                            .text_color(p.text_muted)
+                                            .child(item.proxy_type.badge_text()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .w(px(170.0))
-                                    .text_xs()
-                                    .text_color(fg.opacity(0.9))
-                                    .child(format!("{}:{}", p.local_ip, p.local_port)),
+                                    .w(px(130.0))
+                                    .text_color(p.text_secondary)
+                                    .child(item.connection_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(135.0))
+                                    .text_color(p.text_secondary)
+                                    .child(format!("{}:{}", item.local_ip, item.local_port)),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
-                                    .text_color(hsla(205.0 / 360.0, 0.85, 0.68, 1.0))
-                                    .child(p.public_address.clone()),
+                                    .text_color(p.cyan)
+                                    .child(item.public_address.clone()),
                             )
                             .child(
-                                div().w(px(170.0)).flex().items_center().child(
-                                    div()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_full()
-                                        .bg(badge_bg)
-                                        .text_color(badge_fg)
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(badge_text),
-                                ),
+                                div()
+                                    .w(px(136.0))
+                                    .flex()
+                                    .justify_end()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(cell_bg)
+                                            .text_color(cell_fg)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(status_text),
+                                    ),
                             )
                     })),
             )
     }
 
-    fn render_server(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    /// 右侧可折叠详情抽屉（Argus "本机配置" 卡片风格）
+    fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let selected = self
+            .selected_proxy_idx
+            .and_then(|idx| self.data.proxies.get(idx))
+            .or_else(|| self.data.proxies.first());
+
+        let detail_row = |dot: Hsla, label: &'static str, value: String, sub: String| {
+            div()
+                .p_2p5()
+                .rounded_md()
+                .bg(p.surface_alt)
+                .border_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .items_start()
+                .gap_2p5()
+                .child(
+                    div()
+                        .mt_1()
+                        .size(px(8.0))
+                        .rounded_full()
+                        .bg(dot),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().text_xs().text_color(p.text_muted).child(label))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(value),
+                        )
+                        .child(div().text_xs().text_color(p.text_secondary).child(sub)),
+                )
+        };
+
         div()
+            .w(px(296.0))
+            .h_full()
+            .rounded_lg()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .p_3p5()
             .flex()
             .flex_col()
             .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("链路详情"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("三层实时诊断"),
+                    ),
+            )
+            .when_some(selected, |el, item| {
+                let is_pending = matches!(item.caddy_sync, CaddySyncState::Pending { .. });
+                let (pub_dot, pub_val, pub_sub) = if is_pending {
+                    (
+                        p.amber,
+                        "尚未同步到 Caddy".to_string(),
+                        "本地隧道已通，但 443 未写入域名配置".to_string(),
+                    )
+                } else {
+                    match &item.health {
+                        HealthStatus::Healthy { latency_ms } => (
+                            p.emerald,
+                            format!("公网 HTTPS 正常（{} ms）", latency_ms),
+                            item.public_address.clone(),
+                        ),
+                        HealthStatus::Warning(w) => (p.amber, w.clone(), item.public_address.clone()),
+                        HealthStatus::Unhealthy(e) => (p.rose, e.clone(), item.public_address.clone()),
+                        HealthStatus::Unchecked => (
+                            p.text_muted,
+                            "等待首次探测".to_string(),
+                            item.public_address.clone(),
+                        ),
+                    }
+                };
+
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(detail_row(
+                            p.cyan,
+                            "1. 本地服务",
+                            format!("{}:{}", item.local_ip, item.local_port),
+                            format!("代理 {} ({})", item.name, item.proxy_type.badge_text()),
+                        ))
+                        .child(detail_row(
+                            p.violet,
+                            "2. FRP 隧道节点",
+                            item.connection_name.clone(),
+                            format!("服务端 {}", item.server_host),
+                        ))
+                        .child(detail_row(pub_dot, "3. 公网入口与 TLS", pub_val, pub_sub))
+                        .when(is_pending, |box_el| {
+                            box_el.child(
+                                div().pt_1().child(
+                                    Button::new("inspector-sync-caddy")
+                                        .primary()
+                                        .small()
+                                        .w_full()
+                                        .label("立即同步到服务器 Caddy")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.data.sync_all_pending_caddy();
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        }),
+                )
+            })
+    }
+
+    fn render_server_view(&self) -> impl IntoElement {
+        let p = self.palette();
+        div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_2p5()
             .children(self.data.connections.iter().enumerate().map(|(idx, c)| {
-                let gw_desc = match c.gateway_mode {
-                    GatewayMode::ManagedCaddy => format!(
-                        "Caddy 自动 HTTPS 托管中 · 已同步 {} 个域名（{}）",
-                        c.caddy_synced_domains.len(),
-                        if c.caddy_synced_domains.is_empty() {
-                            "无".to_string()
-                        } else {
-                            c.caddy_synced_domains.join("、")
-                        }
+                let (dot, gw_desc) = match c.gateway_mode {
+                    GatewayMode::ManagedCaddy => (
+                        p.emerald,
+                        format!(
+                            "Caddy 自动 HTTPS · 已同步域名：{}",
+                            if c.caddy_synced_domains.is_empty() {
+                                "暂无".to_string()
+                            } else {
+                                c.caddy_synced_domains.join("、")
+                            }
+                        ),
                     ),
-                    GatewayMode::ExternalGateway => format!(
-                        "外部网关共存模式（零侵入）· 上游地址 http://127.0.0.1:{}",
-                        c.vhost_http_port
+                    GatewayMode::ExternalGateway => (
+                        p.cyan,
+                        format!(
+                            "外部网关共存（零侵入）· 1Panel / 宝塔 / nginx 上游填 http://127.0.0.1:{}",
+                            c.vhost_http_port
+                        ),
                     ),
-                    GatewayMode::None => "直连端口模式（未启用 80/443 反代）".to_string(),
+                    GatewayMode::None => (p.text_muted, "直连端口模式（不占 80/443）".to_string()),
                 };
 
                 div()
                     .p_4()
                     .rounded_lg()
+                    .bg(p.surface)
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary.opacity(0.3))
+                    .border_color(p.border)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -637,42 +832,38 @@ impl FrpConsoleApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .child(div().size(px(8.0)).rounded_full().bg(dot))
                                     .child(
                                         div()
-                                            .text_base()
+                                            .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
+                                            .text_color(p.text)
                                             .child(c.name.clone()),
                                     )
                                     .child(
                                         div()
                                             .px_2()
                                             .py_0p5()
-                                            .rounded_md()
-                                            .bg(theme.secondary)
+                                            .rounded_sm()
+                                            .bg(p.elevated)
                                             .text_xs()
-                                            .text_color(theme.secondary_foreground)
+                                            .text_color(p.text_secondary)
                                             .child(c.gateway_mode.label()),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(p.text_muted)
                                     .child(format!(
                                         "{}:{} (SSH {}) · frps :{}",
                                         c.host, c.ssh_port, c.ssh_user, c.frp_port
                                     )),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.foreground.opacity(0.85))
-                                    .child(gw_desc),
-                            ),
+                            .child(div().text_xs().text_color(p.text_secondary).child(gw_desc)),
                     )
                     .child(
-                        Button::new(("ssh-open", idx))
+                        Button::new(("srv-ssh", idx))
                             .ghost()
                             .small()
                             .label("在系统终端打开 SSH"),
@@ -680,68 +871,108 @@ impl FrpConsoleApp {
             }))
     }
 
-    fn render_logs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_logs_view(&self) -> impl IntoElement {
+        let p = self.palette();
         div()
-            .p_4()
+            .flex_1()
+            .h_full()
+            .p_3p5()
             .rounded_lg()
+            .bg(p.surface)
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.secondary.opacity(0.3))
+            .border_color(p.border)
             .flex()
             .flex_col()
             .gap_1p5()
             .children(self.data.logs.iter().map(|line| {
                 div()
                     .text_xs()
-                    .text_color(theme.foreground.opacity(0.9))
+                    .text_color(p.text_secondary)
                     .child(line.clone())
             }))
     }
 
-    fn render_placeholder(&self, title: &'static str, desc: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_placeholder(&self, title: &'static str, desc: &'static str) -> impl IntoElement {
+        let p = self.palette();
         div()
-            .p_6()
+            .flex_1()
+            .h_full()
+            .p_5()
             .rounded_lg()
+            .bg(p.surface)
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.secondary.opacity(0.25))
+            .border_color(p.border)
             .flex()
             .flex_col()
             .gap_2()
             .child(
                 div()
-                    .text_base()
+                    .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
+                    .text_color(p.text)
                     .child(title),
             )
-            .child(div().text_sm().text_color(theme.muted_foreground).child(desc))
+            .child(div().text_xs().text_color(p.text_secondary).child(desc))
+    }
+
+    /// 底部 Argus 风格状态栏
+    fn render_status_bar(&self) -> impl IntoElement {
+        let p = self.palette();
+        div()
+            .h(px(28.0))
+            .px_4()
+            .bg(p.canvas)
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_xs()
+            .text_color(p.text_muted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child("v2.0.0-alpha.1")
+                    .child(format!("连接 {}", self.data.connections.len()))
+                    .child(format!("代理 {}", self.data.proxies.len()))
+                    .child("DirectX 11 GPU"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().size(px(6.0)).rounded_full().bg(p.emerald))
+                            .child("每 3 秒自动探测"),
+                    ),
+            )
     }
 }
 
 impl Render for FrpConsoleApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-        let content = match self.tab {
-            NavTab::Overview => self.render_overview(cx).into_any_element(),
-            NavTab::Proxies => self.render_proxies(cx).into_any_element(),
+        let p = self.palette();
+        let main_body = match self.tab {
+            NavTab::Overview | NavTab::Proxies => self.render_proxies_table(cx).into_any_element(),
             NavTab::Discovery => self
                 .render_placeholder(
-                    "服务发现（Phase 2 接入）",
-                    "将通过 Windows 原生端口枚举扫描本机监听服务（进程名、PID、绑定地址），一键生成 FRP 代理映射。",
-                    cx,
+                    "本机服务发现（即将接入）",
+                    "自动扫描 Windows 本机监听端口（进程名、PID、监听地址），一键创建 FRP 代理。",
                 )
                 .into_any_element(),
-            NavTab::Server => self.render_server(cx).into_any_element(),
-            NavTab::Logs => self.render_logs(cx).into_any_element(),
+            NavTab::Server => self.render_server_view().into_any_element(),
+            NavTab::Logs => self.render_logs_view().into_any_element(),
             NavTab::Settings => self
                 .render_placeholder(
-                    "应用设置（Phase 2 / Phase 4 接入）",
-                    "支持 Windows 开机自启、DPAPI 凭据保护、雨云对象存储 + GitHub Releases 自动更新。",
-                    cx,
+                    "系统设置（即将接入）",
+                    "包含数据目录管理、Windows 开机自启、DPAPI 凭据加密、雨云对象存储 + GitHub Releases 自动更新。",
                 )
                 .into_any_element(),
         };
@@ -749,18 +980,24 @@ impl Render for FrpConsoleApp {
         div()
             .size_full()
             .flex()
-            .bg(bg)
-            .text_color(fg)
-            .child(self.render_sidebar(cx))
+            .flex_col()
+            .bg(p.canvas)
+            .text_color(p.text)
+            .child(self.render_title_bar(cx))
+            .child(self.render_nav_bar(cx))
+            .child(self.render_metric_strip())
             .child(
                 div()
                     .flex_1()
-                    .h_full()
+                    .px_4()
+                    .pb_3()
+                    .pt_1()
                     .flex()
-                    .flex_col()
+                    .gap_2p5()
                     .overflow_hidden()
-                    .child(self.render_header(cx))
-                    .child(div().flex_1().p_6().overflow_hidden().child(content)),
+                    .child(main_body)
+                    .when(self.show_inspector, |el| el.child(self.render_inspector(cx))),
             )
+            .child(self.render_status_bar())
     }
 }
