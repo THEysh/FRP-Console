@@ -13,3 +13,4 @@ path = "src/main.rs"
 [dependencies]
 frp-core = { path = "../core" }
 gpui-kit.workspace = true
+tray-icon.workspace = true

@@ -22,4 +22,5 @@ dirs = "6"
 ureq = { version = "2", features = ["json"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 russh = { version = "0.66.2", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa"] }
+tray-icon = "0.28"
 gpui-kit = "1.1.0"

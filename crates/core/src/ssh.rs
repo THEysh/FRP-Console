@@ -255,6 +255,196 @@ pub fn fetch_remote_logs(
     Ok(out.stdout.lines().map(|l| l.to_string()).collect())
 }
 
+/// 渲染标准 `frps.toml`（供裸机一键部署使用）
+pub fn render_frps_toml(frp_port: u16, auth_token: &str, vhost_http_port: u16) -> String {
+    let mut out = String::new();
+    out.push_str("# 由 FRP-Console v2 自动生成\n");
+    out.push_str(&format!("bindPort = {}\n", if frp_port == 0 { 7000 } else { frp_port }));
+    if vhost_http_port > 0 {
+        out.push_str(&format!("vhostHTTPPort = {}\n", vhost_http_port));
+    }
+    if !auth_token.trim().is_empty() {
+        out.push_str("\nauth.method = \"token\"\n");
+        out.push_str(&format!("auth.token = {:?}\n", auth_token.trim()));
+    }
+    out.push_str("\nlog.level = \"info\"\nlog.maxDays = 3\n");
+    out
+}
+
+/// 裸机一键安装与启用 Caddy（仅在 80/443 空闲或已由本软件托管时执行，绝不覆盖已有 nginx/面板）
+pub fn install_caddy_over_ssh(
+    conn: &ServerConnection,
+    password: &str,
+    routes: &[(String, u16)],
+) -> Result<Vec<String>> {
+    let rep = inspect_remote_gateway(conn, password)?;
+    if rep.gateway_mode == GatewayMode::ExternalGateway {
+        anyhow::bail!(
+            "服务器 443 已被其它服务占用（{}），为保护现有业务已拒绝安装 Caddy，请改用「外部网关共存」",
+            rep.port443_owner
+        );
+    }
+
+    let install_script = r#"set -e
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+if ! command -v caddy >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    $SUDO apt-get update -qq && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq caddy
+  elif command -v dnf >/dev/null 2>&1; then
+    $SUDO dnf install -y -q caddy
+  elif command -v yum >/dev/null 2>&1; then
+    $SUDO yum install -y -q caddy
+  else
+    echo "@@INSTALL_FAIL:未找到 apt/dnf/yum，请手动安装 Caddy"
+    exit 1
+  fi
+fi
+$SUDO mkdir -p /etc/caddy/conf.d
+if ! grep -q "import /etc/caddy/conf.d/\*.caddy" /etc/caddy/Caddyfile 2>/dev/null; then
+  printf '# 由 FRP-Console v2 初始化\nimport /etc/caddy/conf.d/*.caddy\n' | $SUDO tee /etc/caddy/Caddyfile >/dev/null
+fi
+if [ ! -f /etc/caddy/conf.d/frp-console.caddy ]; then
+  printf '# 由 FRP-Console v2 自动管理\n' | $SUDO tee /etc/caddy/conf.d/frp-console.caddy >/dev/null
+fi
+if command -v ufw >/dev/null 2>&1; then
+  $SUDO ufw allow 80/tcp >/dev/null 2>&1 || true
+  $SUDO ufw allow 443/tcp >/dev/null 2>&1 || true
+elif command -v firewall-cmd >/dev/null 2>&1; then
+  $SUDO firewall-cmd --permanent --add-port=80/tcp --add-port=443/tcp >/dev/null 2>&1 || true
+  $SUDO firewall-cmd --reload >/dev/null 2>&1 || true
+fi
+$SUDO systemctl enable --now caddy >/dev/null 2>&1 || true
+echo "@@CADDY_INSTALLED"
+"#;
+    let out = ssh_exec(
+        &conn.host,
+        conn.ssh_port,
+        &conn.ssh_user,
+        password,
+        install_script,
+        120,
+    )?;
+    if !out.stdout.contains("@@CADDY_INSTALLED") {
+        anyhow::bail!(
+            "安装 Caddy 失败: {} {}",
+            out.stdout.trim(),
+            out.stderr.trim()
+        );
+    }
+    sync_caddy_over_ssh(conn, password, routes)
+}
+
+/// 裸机一键部署 `frps`（自动识别 amd64/arm64、写入 /etc/frp/frps.toml、注册 systemd、放行端口）
+pub fn bootstrap_frps_over_ssh(conn: &ServerConnection, password: &str) -> Result<String> {
+    let frp_port = if conn.frp_port == 0 { 7000 } else { conn.frp_port };
+    let vhost_port = if conn.vhost_http_port == 0 {
+        8080
+    } else {
+        conn.vhost_http_port
+    };
+    let toml_text = render_frps_toml(frp_port, &conn.auth_token, vhost_port);
+    let toml_b64 = B64.encode(toml_text.as_bytes());
+
+    let script = format!(
+        r#"set -e
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+ARCH=$(uname -m)
+case "$ARCH" in
+  x86_64|amd64) FRP_ARCH="amd64" ;;
+  aarch64|arm64) FRP_ARCH="arm64" ;;
+  *) echo "@@FAIL:不支持的架构 $ARCH"; exit 1 ;;
+esac
+VER="0.61.0"
+if [ ! -x /usr/local/bin/frps ]; then
+  TMPD=$(mktemp -d)
+  URL="https://github.com/fatedier/frp/releases/download/v${{VER}}/frp_${{VER}}_linux_${{FRP_ARCH}}.tar.gz"
+  MIRROR="https://gh-proxy.com/${{URL}}"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 15 --max-time 90 "$MIRROR" -o "$TMPD/frp.tgz" || curl -fsSL --connect-timeout 15 --max-time 90 "$URL" -o "$TMPD/frp.tgz"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$TMPD/frp.tgz" "$MIRROR" || wget -qO "$TMPD/frp.tgz" "$URL"
+  else
+    echo "@@FAIL:服务器缺少 curl/wget"
+    exit 1
+  fi
+  tar -xzf "$TMPD/frp.tgz" -C "$TMPD"
+  $SUDO install -m 755 "$TMPD/frp_${{VER}}_linux_${{FRP_ARCH}}/frps" /usr/local/bin/frps
+  rm -rf "$TMPD"
+fi
+$SUDO mkdir -p /etc/frp
+printf '%s' '{}' | base64 -d | $SUDO tee /etc/frp/frps.toml >/dev/null
+cat <<'EOF' | $SUDO tee /etc/systemd/system/frps.service >/dev/null
+[Unit]
+Description=FRP Server (managed by FRP-Console v2)
+After=network.target
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=3s
+ExecStart=/usr/local/bin/frps -c /etc/frp/frps.toml
+
+[Install]
+WantedBy=multi-user.target
+EOF
+if command -v ufw >/dev/null 2>&1; then
+  $SUDO ufw allow {}/tcp >/dev/null 2>&1 || true
+elif command -v firewall-cmd >/dev/null 2>&1; then
+  $SUDO firewall-cmd --permanent --add-port={}/tcp >/dev/null 2>&1 || true
+  $SUDO firewall-cmd --reload >/dev/null 2>&1 || true
+fi
+$SUDO systemctl daemon-reload
+$SUDO systemctl enable --now frps
+$SUDO systemctl restart frps
+sleep 1
+STATUS=$($SUDO systemctl is-active frps 2>/dev/null || echo unknown)
+echo "@@FRPS_BOOT_OK:$STATUS"
+"#,
+        toml_b64, frp_port, frp_port
+    );
+
+    let out = ssh_exec(
+        &conn.host,
+        conn.ssh_port,
+        &conn.ssh_user,
+        password,
+        &script,
+        150,
+    )?;
+    if let Some(idx) = out.stdout.find("@@FRPS_BOOT_OK:") {
+        let st = out.stdout[idx + 15..].lines().next().unwrap_or("active").trim();
+        return Ok(st.to_string());
+    }
+    if let Some(idx) = out.stdout.find("@@FAIL:") {
+        anyhow::bail!("{}", out.stdout[idx + 7..].trim());
+    }
+    anyhow::bail!(
+        "一键部署 frps 失败: {} {}",
+        out.stdout.trim(),
+        out.stderr.trim()
+    )
+}
+
+/// 控制远端 frps 服务（restart / stop / start）
+pub fn control_frps_over_ssh(
+    conn: &ServerConnection,
+    password: &str,
+    action: &str,
+) -> Result<String> {
+    let safe_act = match action {
+        "start" | "stop" | "restart" => action,
+        _ => "restart",
+    };
+    let cmd = format!(
+        "SUDO=\"\"; [ \"$(id -u)\" -ne 0 ] && SUDO=\"sudo\"; $SUDO systemctl {} frps && $SUDO systemctl is-active frps || true",
+        safe_act
+    );
+    let out = ssh_exec(&conn.host, conn.ssh_port, &conn.ssh_user, password, &cmd, 15)?;
+    Ok(out.stdout.lines().last().unwrap_or("ok").trim().to_string())
+}
+
 /// 渲染托管 Caddy 配置（`/etc/caddy/conf.d/frp-console.caddy`）：去重排序、过滤通配符
 pub fn render_caddyfile(routes: &[(String, u16)]) -> (String, Vec<String>) {
     let mut seen = BTreeSet::new();
@@ -394,5 +584,13 @@ mod tests {
         assert!(s.contains("server_name app.example.com;"));
         assert!(s.contains("proxy_pass http://127.0.0.1:8080;"));
         assert!(s.contains("proxy_set_header Host $host;"));
+    }
+
+    #[test]
+    fn frps_toml_includes_bind_vhost_and_token() {
+        let t = render_frps_toml(7000, "my-secret", 8080);
+        assert!(t.contains("bindPort = 7000"));
+        assert!(t.contains("vhostHTTPPort = 8080"));
+        assert!(t.contains("auth.token = \"my-secret\""));
     }
 }

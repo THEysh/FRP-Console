@@ -280,6 +280,76 @@ pub fn read_ssh_secret(conn_id: &str) -> Option<String> {
     String::from_utf8(plain).ok()
 }
 
+/// 在系统默认浏览器中打开 URL
+pub fn open_url_in_browser(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("URL 为空");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .context("唤起默认浏览器失败")?;
+    }
+    Ok(())
+}
+
+/// 配置或取消 Windows 开机自启（HKCU\...\Run，无需管理员权限）
+pub fn set_launch_at_login(enabled: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        const VALUE_NAME: &str = "FRP-Console-v2";
+        let mut cmd = std::process::Command::new("reg");
+        cmd.creation_flags(0x0800_0000);
+        if enabled {
+            let exe = std::env::current_exe().context("获取当前可执行文件路径失败")?;
+            let val = format!("\"{}\"", exe.display());
+            let out = cmd
+                .args(["add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &val, "/f"])
+                .output()
+                .context("写入开机自启注册表失败")?;
+            if !out.status.success() {
+                anyhow::bail!("写入开机自启失败: {}", String::from_utf8_lossy(&out.stderr));
+            }
+        } else {
+            let _ = cmd
+                .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
+                .output();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+    }
+    Ok(())
+}
+
+/// 查询当前是否已写入 Windows 开机自启
+pub fn is_launch_at_login_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        const VALUE_NAME: &str = "FRP-Console-v2";
+        std::process::Command::new("reg")
+            .args(["query", RUN_KEY, "/v", VALUE_NAME])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

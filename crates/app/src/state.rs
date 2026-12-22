@@ -5,8 +5,6 @@ use frp_core::{
     ProxyConfig, ProxyItem, ProxyType, ServerConnection, UpdateInfo,
     config::{load_connection_proxies, save_connection_config, to_proxy_item},
     discovery::scan_listening_ports,
-    frpc::fetch_runtime_status,
-    health::check_proxy_health,
     logs::read_frpc_log_tail,
     settings::{load_settings, next_admin_port, save_settings, save_ssh_secret},
 };
@@ -337,29 +335,6 @@ impl AppData {
             self.frpc_logs = read_frpc_log_tail(cid, 120);
         } else {
             self.frpc_logs.clear();
-        }
-    }
-
-    /// 同步一轮三层健康检查（可由界面刷新按钮或后台轮询触发）
-    pub fn run_health_check_now(&mut self) {
-        self.rebuild_proxy_items();
-        let mut rt_maps = HashMap::new();
-        for conn in &self.settings.connections {
-            if conn.tunnel_running {
-                if let Ok(m) = fetch_runtime_status(conn) {
-                    rt_maps.insert(conn.id.clone(), m);
-                }
-            }
-        }
-        for item in &mut self.proxies {
-            if let Some(conn) = self
-                .settings
-                .connections
-                .iter()
-                .find(|c| c.id == item.connection_id)
-            {
-                item.health = check_proxy_health(item, conn, rt_maps.get(&conn.id));
-            }
         }
     }
 
