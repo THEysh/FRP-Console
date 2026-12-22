@@ -2,11 +2,15 @@ name: FRP-Console v2 (Rust + GPUI) CI & Release
 
 on:
   push:
-    branches: [main, v2-gpui]
+    branches: [main]
     tags: ["v2.*"]
   pull_request:
-    branches: [main, v2-gpui]
+    branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: write
@@ -52,7 +56,7 @@ jobs:
         run: |
           $ver = (Select-String -Path Cargo.toml -Pattern 'version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           Push-Location build
-          makensis "/DAPP_VERSION=$ver" installer-v2.nsi
+          makensis /INPUTCHARSET UTF8 "/DAPP_VERSION=$ver" installer-v2.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
           New-Item -ItemType Directory -Force -Path dist/win-portable/resources/frpc | Out-Null
