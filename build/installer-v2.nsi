@@ -5,7 +5,7 @@
 !define MUI_ICON "icon.ico"
 !define MUI_UNICON "icon.ico"
 !ifndef APP_VERSION
-  !define APP_VERSION "2.0.0-alpha.1"
+  !define APP_VERSION "2.0.0"
 !endif
 
 Name "${APP_NAME} ${APP_VERSION}"

@@ -651,7 +651,33 @@ pub fn open_system_ssh_terminal(host: &str, port: u16, user: &str) -> Result<()>
         Ok(())
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "tell application \"Terminal\" to do script \"ssh -p {} {}\"",
+            port_str, target
+        );
+        Command::new("osascript").args(["-e", &script]).spawn()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let ssh_cmd = format!("ssh -p {} {}", port_str, target);
+        for (term, args) in [
+            ("x-terminal-emulator", vec!["-e", &ssh_cmd]),
+            ("gnome-terminal", vec!["--", "sh", "-c", &ssh_cmd]),
+            ("konsole", vec!["-e", "sh", "-c", &ssh_cmd]),
+            ("xterm", vec!["-e", &ssh_cmd]),
+        ] {
+            if Command::new(term).args(&args).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("未找到可用的 Linux 终端模拟器（x-terminal-emulator / gnome-terminal / xterm）")
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (target, port_str);
         Ok(())

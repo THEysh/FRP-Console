@@ -94,27 +94,47 @@ fn sanitize_id(raw: &str) -> String {
     }
 }
 
-/// 自动发现本机可用的 `frpc.exe`（优先当前 exe 同级 resources，其次系统 PATH，再兜底已有安装目录）
+/// 自动发现本机可用的 `frpc`（优先应用内置 resources / macOS .app Resources / Linux /usr/share，其次系统 PATH）
 pub fn discover_frpc_binary() -> Option<String> {
+    let bin_name = if cfg!(windows) { "frpc.exe" } else { "frpc" };
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent() {
-            candidates.push(dir.join("frpc.exe"));
-            candidates.push(dir.join("resources").join("frpc").join("frpc.exe"));
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(bin_name));
+        candidates.push(dir.join("resources").join("frpc").join(bin_name));
+        // macOS .app bundle: Contents/MacOS/frp-console -> Contents/Resources/frpc/frpc
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("Resources").join("frpc").join(bin_name));
         }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from("/usr/share/frp-console/frpc/frpc"));
+        candidates.push(PathBuf::from("/usr/local/bin/frpc"));
+    }
+    #[cfg(windows)]
     if let Some(local_app) = dirs::data_local_dir() {
+        candidates.push(
+            local_app
+                .join("Programs")
+                .join("FRP-Console-v2")
+                .join("resources")
+                .join("frpc")
+                .join(bin_name),
+        );
         candidates.push(
             local_app
                 .join("Programs")
                 .join("FRP-Console")
                 .join("resources")
                 .join("frpc")
-                .join("frpc.exe"),
+                .join(bin_name),
         );
     }
     if let Ok(path_var) = std::env::var("PATH") {
         for part in std::env::split_paths(&path_var) {
-            candidates.push(part.join(if cfg!(windows) { "frpc.exe" } else { "frpc" }));
+            candidates.push(part.join(bin_name));
         }
     }
     for path in candidates {
@@ -289,6 +309,20 @@ pub fn open_dir_in_explorer(dir: &Path) -> Result<()> {
             .spawn()
             .context("打开目录失败")?;
     }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dir)
+            .spawn()
+            .context("打开 Finder 失败")?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .context("打开文件管理器失败")?;
+    }
     Ok(())
 }
 
@@ -304,6 +338,20 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
         std::process::Command::new("cmd")
             .args(["/C", "start", "", trimmed])
             .creation_flags(0x0800_0000)
+            .spawn()
+            .context("唤起默认浏览器失败")?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .context("唤起默认浏览器失败")?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
             .spawn()
             .context("唤起默认浏览器失败")?;
     }

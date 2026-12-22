@@ -15,12 +15,31 @@ pub struct ListeningPort {
     pub loopback_only: bool,
 }
 
-/// 扫描本机 TCP 监听端口（Windows 使用 netstat -ano -p tcp + tasklist，静默无弹窗）
+/// 扫描本机 TCP 监听端口（跨平台：Windows netstat+tasklist / macOS lsof / Linux ss）
 pub fn scan_listening_ports() -> Vec<ListeningPort> {
+    #[cfg(windows)]
+    {
+        scan_listening_ports_windows()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        scan_listening_ports_macos()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        scan_listening_ports_linux()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        vec![]
+    }
+}
+
+#[cfg(windows)]
+fn scan_listening_ports_windows() -> Vec<ListeningPort> {
     let pid_names = collect_pid_names();
     let mut cmd = Command::new("netstat");
     cmd.args(["-ano", "-p", "tcp"]);
-    #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let Ok(output) = cmd.output() else {
@@ -53,26 +72,107 @@ pub fn scan_listening_ports() -> Vec<ListeningPort> {
             .cloned()
             .unwrap_or_else(|| if pid == 4 { "System".into() } else { format!("PID {}", pid) });
 
-        by_key
-            .entry((port, pid))
-            .and_modify(|e| {
-                if !loopback {
-                    e.loopback_only = false;
-                    e.bind_addr = addr.clone();
-                }
-            })
-            .or_insert(ListeningPort {
-                port,
-                bind_addr: addr,
-                pid,
-                process_name,
-                loopback_only: loopback,
-            });
+        insert_or_merge(&mut by_key, port, pid, addr, process_name, loopback);
     }
 
     let mut list: Vec<ListeningPort> = by_key.into_values().collect();
     list.sort_by_key(|p| (p.port, p.pid));
     list
+}
+
+#[cfg(target_os = "macos")]
+fn scan_listening_ports_macos() -> Vec<ListeningPort> {
+    let Ok(output) = Command::new("lsof")
+        .args(["-nP", "-iTCP", "-sTCP:LISTEN"])
+        .output()
+    else {
+        return vec![];
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut by_key: HashMap<(u16, u32), ListeningPort> = HashMap::new();
+    for line in text.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 9 {
+            continue;
+        }
+        let process_name = parts[0].to_string();
+        let pid: u32 = parts[1].parse().unwrap_or(0);
+        let endpoint = parts[8];
+        let Some((addr, port)) = split_host_port(endpoint) else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let loopback = addr == "127.0.0.1" || addr == "::1" || addr == "[::1]";
+        insert_or_merge(&mut by_key, port, pid, addr, process_name, loopback);
+    }
+    let mut list: Vec<ListeningPort> = by_key.into_values().collect();
+    list.sort_by_key(|p| (p.port, p.pid));
+    list
+}
+
+#[cfg(target_os = "linux")]
+fn scan_listening_ports_linux() -> Vec<ListeningPort> {
+    let Ok(output) = Command::new("ss").args(["-tlnpH"]).output() else {
+        return vec![];
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut by_key: HashMap<(u16, u32), ListeningPort> = HashMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let Some((addr, port)) = split_host_port(parts[3]) else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let extra = parts.get(5..).map(|s| s.join(" ")).unwrap_or_default();
+        let process_name = extra
+            .split('"')
+            .nth(1)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "unknown".into());
+        let pid = extra
+            .split("pid=")
+            .nth(1)
+            .and_then(|s| s.split([',', ')']).next())
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0);
+        let loopback = addr == "127.0.0.1" || addr == "::1" || addr == "[::1]";
+        insert_or_merge(&mut by_key, port, pid, addr, process_name, loopback);
+    }
+    let mut list: Vec<ListeningPort> = by_key.into_values().collect();
+    list.sort_by_key(|p| (p.port, p.pid));
+    list
+}
+
+fn insert_or_merge(
+    by_key: &mut HashMap<(u16, u32), ListeningPort>,
+    port: u16,
+    pid: u32,
+    addr: String,
+    process_name: String,
+    loopback: bool,
+) {
+    by_key
+        .entry((port, pid))
+        .and_modify(|e| {
+            if !loopback {
+                e.loopback_only = false;
+                e.bind_addr = addr.clone();
+            }
+        })
+        .or_insert(ListeningPort {
+            port,
+            bind_addr: addr,
+            pid,
+            process_name,
+            loopback_only: loopback,
+        });
 }
 
 fn split_host_port(endpoint: &str) -> Option<(String, u16)> {
@@ -82,6 +182,7 @@ fn split_host_port(endpoint: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
+#[cfg(windows)]
 fn collect_pid_names() -> HashMap<u32, String> {
     let mut map = HashMap::new();
     let mut cmd = Command::new("tasklist");

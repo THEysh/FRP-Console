@@ -42,14 +42,14 @@ fn main() {
                 // 将 EXE 内嵌的品牌图标 (resource #1) 同步到任务栏与窗口标题栏图标
                 apply_process_window_icon();
 
-                // 点击窗口关闭按钮时最小化隐藏到系统托盘，保持 frpc 隧道不断线；仅托盘「彻底退出」才真正退出
+                // Windows 下点击关闭按钮时最小化隐藏到系统托盘，保持 frpc 隧道不断线；仅托盘「彻底退出」才真正退出
                 let fq = force_quit_close.clone();
                 window.on_window_should_close(cx, move |_window, _cx| {
-                    if fq.load(Ordering::SeqCst) {
-                        true
-                    } else {
+                    if cfg!(windows) && !fq.load(Ordering::SeqCst) {
                         hide_main_windows();
                         false
+                    } else {
+                        true
                     }
                 });
 
