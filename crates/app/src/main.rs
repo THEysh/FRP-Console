@@ -62,9 +62,15 @@ fn install_panic_hook() {
 
 fn main() {
     install_panic_hook();
+
+    // 单实例互斥保护：若已有 FRP 控制台在运行，直接唤醒已有主窗口并退出，绝不多开冲突实例
+    let Some(single_instance) = SingleInstanceGuard::acquire_or_wake() else {
+        return;
+    };
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
@@ -76,6 +82,9 @@ fn main() {
             let mut options = TitleBar::window_options();
             options.window_bounds = Some(WindowBounds::Windowed(bounds));
             options.window_min_size = Some(size(px(920.0), px(600.0)));
+            if let Some(ref mut tb) = options.titlebar {
+                tb.title = Some("FRP 控制台".into());
+            }
 
             let weak_app: Arc<std::sync::Mutex<Option<WeakEntity<FrpConsoleApp>>>> =
                 Arc::new(std::sync::Mutex::new(None));
@@ -104,50 +113,187 @@ fn main() {
             })
             .detach_and_log_err(cx);
 
-            // 轻量托盘事件轮询（每 200ms 检查一次菜单与图标点击，零阻塞）
-            if let Some(tray_handle) = tray {
-                let fq = force_quit.clone();
-                let weak_app_tray = weak_app.clone();
-                cx.spawn(async move |cx| {
-                    let _keep_alive = tray_handle;
-                    loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(200))
-                            .await;
-                        if let Some(action) = _keep_alive.poll_event() {
-                            let app_opt = weak_app_tray.lock().ok().and_then(|g| g.clone());
-                            match action {
-                                TrayAction::Show => {
-                                    restore_main_windows();
-                                    cx.update(|cx| cx.activate(true));
+            // 轻量托盘事件 + 单实例唤醒轮询（每 200ms 检查一次，零阻塞；即使托盘不可用仍响应二次启动唤醒）
+            let fq = force_quit.clone();
+            let weak_app_tray = weak_app.clone();
+            cx.spawn(async move |cx| {
+                let _keep_tray = tray;
+                let _keep_guard = single_instance;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                    if _keep_guard.poll_wakeup() {
+                        restore_main_windows();
+                        cx.update(|cx| cx.activate(true));
+                    }
+                    if let Some(action) = _keep_tray.as_ref().and_then(|t| t.poll_event()) {
+                        let app_opt = weak_app_tray.lock().ok().and_then(|g| g.clone());
+                        match action {
+                            TrayAction::Show => {
+                                restore_main_windows();
+                                cx.update(|cx| cx.activate(true));
+                            }
+                            TrayAction::StartAll => {
+                                if let Some(weak) = app_opt {
+                                    let _ = weak.update(cx, |app, cx| app.start_all_tunnels(cx));
                                 }
-                                TrayAction::StartAll => {
-                                    if let Some(weak) = app_opt {
-                                        let _ = weak.update(cx, |app, cx| app.start_all_tunnels(cx));
-                                    }
+                            }
+                            TrayAction::StopAll => {
+                                if let Some(weak) = app_opt {
+                                    let _ = weak.update(cx, |app, cx| app.stop_all_tunnels(cx));
                                 }
-                                TrayAction::StopAll => {
-                                    if let Some(weak) = app_opt {
-                                        let _ = weak.update(cx, |app, cx| app.stop_all_tunnels(cx));
-                                    }
+                            }
+                            TrayAction::Quit => {
+                                fq.store(true, Ordering::SeqCst);
+                                if let Some(weak) = app_opt {
+                                    let _ = weak.update(cx, |app, cx| app.stop_all_tunnels(cx));
                                 }
-                                TrayAction::Quit => {
-                                    fq.store(true, Ordering::SeqCst);
-                                    if let Some(weak) = app_opt {
-                                        let _ = weak.update(cx, |app, cx| app.stop_all_tunnels(cx));
-                                    }
-                                    cx.update(|cx| cx.quit());
-                                    break;
-                                }
+                                cx.update(|cx| cx.quit());
+                                break;
                             }
                         }
                     }
-                })
-                .detach();
-            }
+                }
+            })
+            .detach();
 
             cx.activate(true);
         });
+}
+
+// ---------------- 跨平台单实例互斥锁与主窗口唤醒 ----------------
+
+#[cfg(windows)]
+struct SingleInstanceGuard {
+    mutex: windows_sys::Win32::Foundation::HANDLE,
+    wakeup_event: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for SingleInstanceGuard {}
+#[cfg(windows)]
+unsafe impl Sync for SingleInstanceGuard {}
+
+#[cfg(windows)]
+impl SingleInstanceGuard {
+    fn wide_name(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn acquire_or_wake() -> Option<Self> {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::{
+            CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+
+        let mutex_name = Self::wide_name("Local\\FRPConsoleSingleInstanceMutex");
+        let event_name = Self::wide_name("Local\\FRPConsoleWakeupEvent");
+
+        unsafe {
+            let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+            if mutex.is_null() {
+                // 创建互斥量失败时不阻断正常启动
+                return Some(Self {
+                    mutex: std::ptr::null_mut(),
+                    wakeup_event: std::ptr::null_mut(),
+                });
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
+                if !ev.is_null() {
+                    let _ = SetEvent(ev);
+                    CloseHandle(ev);
+                }
+                CloseHandle(mutex);
+                return None;
+            }
+            // 自动重置事件：二次启动触发 SetEvent 后，首个实例的 WaitForSingleObject(0) 消费一次即自动复位
+            let wakeup_event = CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr());
+            Some(Self {
+                mutex,
+                wakeup_event,
+            })
+        }
+    }
+
+    fn poll_wakeup(&self) -> bool {
+        if self.wakeup_event.is_null() {
+            return false;
+        }
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(self.wakeup_event, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            if !self.wakeup_event.is_null() {
+                CloseHandle(self.wakeup_event);
+            }
+            if !self.mutex.is_null() {
+                CloseHandle(self.mutex);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct SingleInstanceGuard {
+    _lock_file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl SingleInstanceGuard {
+    fn acquire_or_wake() -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        unsafe extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+
+        let dir = frp_core::settings::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let lock_path = dir.join("app.lock");
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+        else {
+            return None;
+        };
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            return None;
+        }
+        Some(Self { _lock_file: file })
+    }
+
+    fn poll_wakeup(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+struct SingleInstanceGuard;
+
+#[cfg(not(any(windows, unix)))]
+impl SingleInstanceGuard {
+    fn acquire_or_wake() -> Option<Self> {
+        Some(Self)
+    }
+
+    fn poll_wakeup(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(windows)]

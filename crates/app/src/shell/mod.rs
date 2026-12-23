@@ -255,9 +255,11 @@ impl FrpConsoleApp {
         // 后台静默定时三层探测（窗口隐藏至托盘时自动放宽间隔至 15s+ 并跳过 netstat，降低后台开销）
         cx.spawn(async move |this, cx| {
             loop {
-                let base_secs = this
-                    .update(cx, |this, _| this.data.settings.poll_interval_secs.clamp(3, 60))
-                    .unwrap_or(5);
+                let Ok(base_secs) =
+                    this.update(cx, |this, _| this.data.settings.poll_interval_secs.clamp(3, 60))
+                else {
+                    break;
+                };
                 let hidden = crate::is_window_hidden();
                 let wait_secs = if hidden {
                     (base_secs * 3).max(15)

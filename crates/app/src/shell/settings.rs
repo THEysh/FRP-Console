@@ -329,7 +329,7 @@ impl FrpConsoleApp {
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text)
-                                        .child("v2 独立数据目录"),
+                                        .child("应用数据目录"),
                                 )
                                 .child(self.subtle_btn("open-data-dir", "打开目录").on_click(
                                     cx.listener(move |this, _, _, cx| {

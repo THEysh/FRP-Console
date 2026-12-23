@@ -89,7 +89,7 @@ impl FrpcConfig {
     pub fn render_toml(&self) -> String {
         let mut out = String::new();
         out.push_str("# ============================================================\n");
-        out.push_str("# FRP 客户端配置 · 由 FRP-Console v2 (Rust/GPUI) 管理\n");
+        out.push_str("# FRP 客户端配置 · 由 FRP Console 管理\n");
         out.push_str("# ============================================================\n\n");
         out.push_str(&format!("serverAddr = {:?}\n", self.server_addr));
         out.push_str(&format!("serverPort = {}\n", self.server_port));

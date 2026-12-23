@@ -95,7 +95,7 @@ impl AppData {
             frpc: FrpcManager::new(),
             listeners: vec![],
             logs: vec![format!(
-                "[启动] FRP-Console v2 已加载 · 数据目录: {}",
+                "[启动] FRP 控制台已加载 · 数据目录: {}",
                 frp_core::settings::data_dir().display()
             )],
             frpc_logs: vec![],

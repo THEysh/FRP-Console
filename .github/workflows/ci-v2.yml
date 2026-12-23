@@ -160,7 +160,7 @@ jobs:
           Priority: optional
           Architecture: amd64
           Maintainer: THEysh <https://github.com/THEysh/FRP-Console>
-          Description: FRP Console v2 - Native Rust + GPUI desktop client for frp
+          Description: FRP Console - Native Rust + GPUI desktop client for frp
           EOF
           dpkg-deb --build "${DEB_ROOT}" "dist/FRP-Console-${VER}-linux-amd64.deb"
 
@@ -291,7 +291,7 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            ## FRP Console v2（Rust + GPUI 原生重构版）
+            ## FRP Console（Rust + GPUI 原生桌面客户端）
 
             全新纯 Rust + GPUI 原生桌面端，彻底告别 Electron 内存占用（~60 MB 常驻内存），支持 Windows / macOS / Linux 全平台开箱即用（内置官方 `frpc v0.61.0`）：
 

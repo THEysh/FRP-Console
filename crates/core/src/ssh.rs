@@ -368,7 +368,7 @@ pub fn fetch_remote_logs(
 /// 渲染标准 `frps.toml`（供裸机一键部署使用）
 pub fn render_frps_toml(frp_port: u16, auth_token: &str, vhost_http_port: u16) -> String {
     let mut out = String::new();
-    out.push_str("# 由 FRP-Console v2 自动生成\n");
+    out.push_str("# 由 FRP Console 自动生成\n");
     out.push_str(&format!("bindPort = {}\n", if frp_port == 0 { 7000 } else { frp_port }));
     if vhost_http_port > 0 {
         out.push_str(&format!("vhostHTTPPort = {}\n", vhost_http_port));
@@ -412,10 +412,10 @@ if ! command -v caddy >/dev/null 2>&1; then
 fi
 $SUDO mkdir -p /etc/caddy/conf.d
 if ! grep -q "import /etc/caddy/conf.d/\*.caddy" /etc/caddy/Caddyfile 2>/dev/null; then
-  printf '# 由 FRP-Console v2 初始化\nimport /etc/caddy/conf.d/*.caddy\n' | $SUDO tee /etc/caddy/Caddyfile >/dev/null
+  printf '# 由 FRP Console 初始化\nimport /etc/caddy/conf.d/*.caddy\n' | $SUDO tee /etc/caddy/Caddyfile >/dev/null
 fi
 if [ ! -f /etc/caddy/conf.d/frp-console.caddy ]; then
-  printf '# 由 FRP-Console v2 自动管理\n' | $SUDO tee /etc/caddy/conf.d/frp-console.caddy >/dev/null
+  printf '# 由 FRP Console 自动管理\n' | $SUDO tee /etc/caddy/conf.d/frp-console.caddy >/dev/null
 fi
 if command -v ufw >/dev/null 2>&1; then
   $SUDO ufw allow 80/tcp >/dev/null 2>&1 || true
@@ -487,7 +487,7 @@ $SUDO mkdir -p /etc/frp
 printf '%s' '{}' | base64 -d | $SUDO tee /etc/frp/frps.toml >/dev/null
 cat <<'EOF' | $SUDO tee /etc/systemd/system/frps.service >/dev/null
 [Unit]
-Description=FRP Server (managed by FRP-Console v2)
+Description=FRP Server (managed by FRP Console)
 After=network.target
 
 [Service]
@@ -570,7 +570,7 @@ pub fn render_caddyfile(routes: &[(String, u16)]) -> (String, Vec<String>) {
     }
     ordered.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut out = String::from("# 由 FRP-Console v2 自动管理，请勿手工修改\n");
+    let mut out = String::from("# 由 FRP Console 自动管理，请勿手工修改\n");
     for (domain, port) in &ordered {
         out.push_str(&format!(
             "\n{} {{\n    reverse_proxy 127.0.0.1:{} {{\n        header_up Host {{http.request.host}}\n        header_up X-Real-IP {{remote_host}}\n    }}\n}}\n",

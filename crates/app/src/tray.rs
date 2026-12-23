@@ -46,7 +46,7 @@ mod native {
 
             let icon = load_embedded_icon().or_else(build_brand_icon)?;
             let tray = TrayIconBuilder::new()
-                .with_tooltip("FRP 控制台 v2（后台运行中）")
+                .with_tooltip("FRP 控制台（后台运行中）")
                 .with_menu(Box::new(menu))
                 .with_icon(icon)
                 .build()
@@ -62,35 +62,35 @@ mod native {
         }
 
         pub fn poll_event(&self) -> Option<TrayAction> {
-            if let Ok(ev) = MenuEvent::receiver().try_recv() {
+            let mut action = None;
+            while let Ok(ev) = MenuEvent::receiver().try_recv() {
                 if ev.id == self.show_id {
-                    return Some(TrayAction::Show);
-                }
-                if ev.id == self.start_all_id {
-                    return Some(TrayAction::StartAll);
-                }
-                if ev.id == self.stop_all_id {
-                    return Some(TrayAction::StopAll);
-                }
-                if ev.id == self.quit_id {
-                    return Some(TrayAction::Quit);
+                    action = Some(TrayAction::Show);
+                } else if ev.id == self.start_all_id {
+                    action = Some(TrayAction::StartAll);
+                } else if ev.id == self.stop_all_id {
+                    action = Some(TrayAction::StopAll);
+                } else if ev.id == self.quit_id {
+                    action = Some(TrayAction::Quit);
                 }
             }
-            if let Ok(
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
+            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                if matches!(
+                    ev,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    }
+                ) && action.is_none()
+                {
+                    action = Some(TrayAction::Show);
                 }
-                | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                },
-            ) = TrayIconEvent::receiver().try_recv()
-            {
-                return Some(TrayAction::Show);
             }
-            None
+            action
         }
     }
 
