@@ -176,6 +176,23 @@ pub fn save_settings(settings: &AppSettings) -> Result<()> {
     write_atomic(&settings_file(), json.as_bytes())
 }
 
+/// 分配下一个严格递增且不冲突的服务器节点 ID（c-1 起，避免删除旧节点后产生 ID 冲突或复用残留配置）
+pub fn next_connection_id(connections: &[ServerConnection]) -> String {
+    let max_num = connections
+        .iter()
+        .filter_map(|c| c.id.strip_prefix("c-").and_then(|s| s.parse::<u32>().ok()))
+        .max()
+        .unwrap_or(0);
+    let mut n = max_num.saturating_add(1);
+    loop {
+        let candidate = format!("c-{}", n);
+        if !connections.iter().any(|c| c.id == candidate) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
 /// 分配下一个未被占用的本地 frpc 管理端口（7400 起）
 pub fn next_admin_port(connections: &[ServerConnection]) -> u16 {
     let used: Vec<u16> = connections.iter().map(|c| c.admin_port).collect();
@@ -475,11 +492,63 @@ pub fn is_launch_at_login_enabled() -> bool {
 mod tests {
     use super::*;
 
+    fn dummy_conn(id: &str, admin_port: u16) -> ServerConnection {
+        ServerConnection {
+            id: id.into(),
+            name: id.into(),
+            host: "127.0.0.1".into(),
+            ssh_port: 22,
+            ssh_user: "root".into(),
+            frp_port: 7000,
+            auth_token: String::new(),
+            admin_port,
+            admin_user: "admin".into(),
+            admin_password: "pw".into(),
+            vhost_http_port: 8080,
+            gateway_mode: crate::models::GatewayMode::ManagedCaddy,
+            caddy_synced_domains: vec![],
+            enabled: true,
+            tunnel_running: false,
+        }
+    }
+
     #[test]
     fn dpapi_roundtrip() {
         let secret = "my-super-secret-ssh-pass-2026";
         let enc = dpapi_protect(secret.as_bytes()).expect("protect");
         let dec = dpapi_unprotect(&enc).expect("unprotect");
         assert_eq!(String::from_utf8(dec).unwrap(), secret);
+    }
+
+    #[test]
+    fn next_connection_id_never_collides_after_delete() {
+        assert_eq!(next_connection_id(&[]), "c-1");
+
+        let two = vec![dummy_conn("c-1", 7400), dummy_conn("c-2", 7401)];
+        assert_eq!(next_connection_id(&two), "c-3");
+
+        // 删除 c-1 后仅剩 c-2：必须分配 c-3，绝不能碰撞覆盖 c-2
+        let after_delete_first = vec![dummy_conn("c-2", 7401)];
+        assert_eq!(next_connection_id(&after_delete_first), "c-3");
+
+        // 含非标准 ID 与跳跃编号时取最大编号 + 1
+        let mixed = vec![dummy_conn("custom", 7400), dummy_conn("c-5", 7401)];
+        assert_eq!(next_connection_id(&mixed), "c-6");
+    }
+
+    #[test]
+    fn next_admin_port_skips_used_and_reuses_gap() {
+        assert_eq!(next_admin_port(&[]), 7400);
+        let used = vec![dummy_conn("c-1", 7400), dummy_conn("c-2", 7401)];
+        assert_eq!(next_admin_port(&used), 7402);
+        let gap = vec![dummy_conn("c-2", 7401)];
+        assert_eq!(next_admin_port(&gap), 7400);
+    }
+
+    #[test]
+    fn sanitize_id_blocks_path_traversal() {
+        assert_eq!(sanitize_id("../c-1/../../etc"), "c-1etc");
+        assert_eq!(sanitize_id("   "), "default");
+        assert_eq!(sanitize_id("c-12_ok"), "c-12_ok");
     }
 }

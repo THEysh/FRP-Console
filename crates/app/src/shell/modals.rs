@@ -16,6 +16,7 @@ impl FrpConsoleApp {
             return;
         }
         self.editing_proxy_orig = None;
+        self.editing_proxy_orig_conn = None;
         self.proxy_conn_id = self
             .data
             .active_conn_filter
@@ -63,6 +64,7 @@ impl FrpConsoleApp {
         cx: &mut Context<Self>,
     ) {
         self.editing_proxy_orig = Some(item.name.clone());
+        self.editing_proxy_orig_conn = Some(item.connection_id.clone());
         self.proxy_conn_id = item.connection_id.clone();
         self.proxy_type = item.proxy_type.clone();
         self.p_name
@@ -180,13 +182,34 @@ impl FrpConsoleApp {
         };
 
         let orig = self.editing_proxy_orig.clone();
+        let orig_conn = self.editing_proxy_orig_conn.clone();
+        let is_moving_conn = orig_conn.as_deref().is_some_and(|oc| oc != cid);
+        let exclude_name = if is_moving_conn { None } else { orig.as_deref() };
+        if self
+            .data
+            .has_duplicate_proxy_name(&cid, &cfg.name, exclude_name)
+        {
+            self.proxy_modal_error = Some(format!(
+                "节点「{}」下已存在同名代理「{}」，请更换名称",
+                target_conn.name, cfg.name
+            ));
+            cx.notify();
+            return;
+        }
         let should_auto_sync = self.proxy_auto_sync_caddy
             && matches!(self.proxy_type, ProxyType::Http | ProxyType::Https)
             && custom_domains.iter().any(|d| !d.contains('*'))
             && target_conn.gateway_mode == GatewayMode::ManagedCaddy;
 
         self.proxy_modal_error = None;
-        self.data.save_proxy(&cid, cfg, orig.as_deref());
+        if is_moving_conn
+            && let (Some(old_cid), Some(old_name)) = (orig_conn.as_deref(), orig.as_deref())
+        {
+            self.data.delete_proxy(old_cid, old_name);
+            self.data.save_proxy(&cid, cfg, None);
+        } else {
+            self.data.save_proxy(&cid, cfg, orig.as_deref());
+        }
         self.modal = ActiveModal::None;
         if should_auto_sync {
             self.sync_caddy_for_conn(&cid, cx);

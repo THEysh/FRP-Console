@@ -406,4 +406,107 @@ mod tests {
         };
         assert!(good.validate().is_ok());
     }
+
+    #[test]
+    fn validate_edge_cases_cover_all_proxy_types() {
+        // 空代理名称
+        let empty_name = ProxyConfig {
+            name: "   ".into(),
+            proxy_type: ProxyType::Tcp,
+            local_ip: "127.0.0.1".into(),
+            local_port: 8080,
+            remote_port: Some(18080),
+            custom_domains: vec![],
+            use_compression: true,
+        };
+        assert!(empty_name.validate().is_err());
+
+        // 本地端口为 0
+        let zero_local = ProxyConfig {
+            name: "ssh".into(),
+            local_port: 0,
+            ..empty_name.clone()
+        };
+        assert!(zero_local.validate().is_err());
+
+        // TCP 缺少远端端口或为 0
+        let tcp_no_remote = ProxyConfig {
+            name: "rdp".into(),
+            remote_port: None,
+            ..empty_name.clone()
+        };
+        assert!(tcp_no_remote.validate().is_err());
+
+        let tcp_zero_remote = ProxyConfig {
+            name: "rdp".into(),
+            remote_port: Some(0),
+            ..empty_name.clone()
+        };
+        assert!(tcp_zero_remote.validate().is_err());
+
+        // UDP 合法配置
+        let udp_ok = ProxyConfig {
+            name: "mc".into(),
+            proxy_type: ProxyType::Udp,
+            local_port: 19132,
+            remote_port: Some(19132),
+            ..empty_name.clone()
+        };
+        assert!(udp_ok.validate().is_ok());
+
+        // HTTP 空域名
+        let http_no_domain = ProxyConfig {
+            name: "web".into(),
+            proxy_type: ProxyType::Http,
+            remote_port: None,
+            custom_domains: vec![],
+            ..empty_name
+        };
+        assert!(http_no_domain.validate().is_err());
+    }
+
+    #[test]
+    fn public_address_handles_gateway_modes_and_protocols() {
+        let mut conn = ServerConnection {
+            id: "c-1".into(),
+            name: "测试".into(),
+            host: "8.137.92.155".into(),
+            ssh_port: 22,
+            ssh_user: "root".into(),
+            frp_port: 7000,
+            auth_token: String::new(),
+            admin_port: 7400,
+            admin_user: "admin".into(),
+            admin_password: "pw".into(),
+            vhost_http_port: 8080,
+            gateway_mode: GatewayMode::ManagedCaddy,
+            caddy_synced_domains: vec![],
+            enabled: true,
+            tunnel_running: false,
+        };
+        let http = ProxyConfig {
+            name: "app".into(),
+            proxy_type: ProxyType::Http,
+            local_ip: "127.0.0.1".into(),
+            local_port: 3000,
+            remote_port: None,
+            custom_domains: vec!["app.example.com".into()],
+            use_compression: true,
+        };
+        assert_eq!(public_address_for(&conn, &http), "https://app.example.com");
+
+        conn.gateway_mode = GatewayMode::ExternalGateway;
+        assert_eq!(public_address_for(&conn, &http), "https://app.example.com");
+
+        let tcp = ProxyConfig {
+            name: "rdp".into(),
+            proxy_type: ProxyType::Tcp,
+            local_ip: "127.0.0.1".into(),
+            local_port: 3389,
+            remote_port: Some(13389),
+            custom_domains: vec![],
+            use_compression: true,
+        };
+        assert_eq!(public_address_for(&conn, &tcp), "8.137.92.155:13389");
+    }
 }

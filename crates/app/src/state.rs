@@ -7,7 +7,9 @@ use frp_core::{
     config::{load_connection_proxies, save_connection_config, to_proxy_item},
     discovery::scan_listening_ports,
     logs::read_frpc_log_tail,
-    settings::{load_settings, next_admin_port, save_settings, save_ssh_secret},
+    settings::{
+        load_settings, next_admin_port, next_connection_id, save_settings, save_ssh_secret,
+    },
     ssh::{RemoteGatewayReport, generate_random_token},
 };
 
@@ -379,17 +381,21 @@ impl AppData {
         ssh_password: Option<String>,
     ) -> String {
         if conn.id.trim().is_empty() {
-            let idx = self.settings.connections.len() + 1;
-            conn.id = format!("c-{}", idx);
+            conn.id = next_connection_id(&self.settings.connections);
             conn.admin_port = next_admin_port(&self.settings.connections);
         }
         let cid = conn.id.clone();
+        let mut needs_frpc_restart = false;
         if let Some(existing) = self
             .settings
             .connections
             .iter_mut()
             .find(|c| c.id == cid)
         {
+            needs_frpc_restart = existing.host != conn.host
+                || existing.frp_port != conn.frp_port
+                || existing.auth_token != conn.auth_token
+                || existing.gateway_mode != conn.gateway_mode;
             *existing = conn.clone();
         } else {
             self.settings.connections.push(conn.clone());
@@ -412,8 +418,25 @@ impl AppData {
         if self.selected_log_conn.is_none() {
             self.selected_log_conn = Some(cid.clone());
         }
+        let mut restarted = false;
+        if needs_frpc_restart && self.frpc.is_running(&cid) && !self.settings.frpc_path.is_empty() {
+            self.frpc.stop(&cid);
+            if let Err(e) = self.frpc.start(&self.settings.frpc_path, &conn) {
+                self.rebuild_proxy_items();
+                self.set_banner(
+                    false,
+                    format!("节点「{}」已保存，但重启隧道失败: {}", conn.name, e),
+                );
+                return cid;
+            }
+            restarted = true;
+        }
         self.rebuild_proxy_items();
-        self.set_banner(true, format!("已保存服务器节点「{}」", conn.name));
+        if restarted {
+            self.set_banner(true, format!("已保存服务器节点「{}」并重启隧道生效", conn.name));
+        } else {
+            self.set_banner(true, format!("已保存服务器节点「{}」", conn.name));
+        }
         cid
     }
 
@@ -426,6 +449,7 @@ impl AppData {
             .iter_mut()
             .find(|x| x.id == conn_id)
         {
+            let mut conn_params_changed = c.gateway_mode != rep.gateway_mode;
             c.gateway_mode = rep.gateway_mode.clone();
             if rep.gateway_mode == GatewayMode::ManagedCaddy {
                 c.set_caddy_synced_domains(rep.caddy_domains.clone());
@@ -435,6 +459,7 @@ impl AppData {
                 && c.frp_port != bp
             {
                 c.frp_port = bp;
+                conn_params_changed = true;
                 backfilled.push(format!("bindPort={}", bp));
             }
             if let Some(vp) = rep.remote_vhost_http_port
@@ -449,9 +474,11 @@ impl AppData {
                 && c.auth_token != *tok
             {
                 c.auth_token = tok.clone();
+                conn_params_changed = true;
                 backfilled.push("auth.token".to_string());
             } else if !rep.frps_installed && c.auth_token.trim().is_empty() {
                 c.auth_token = generate_random_token(20);
+                conn_params_changed = true;
                 backfilled.push("已自动生成强 Token".to_string());
             }
             let conn_snap = c.clone();
@@ -462,7 +489,12 @@ impl AppData {
                 .unwrap_or_default();
             let _ = save_connection_config(&conn_snap, &list);
             if self.frpc.is_running(conn_id) {
-                let _ = self.frpc.reload(&self.settings.frpc_path, &conn_snap);
+                if conn_params_changed && !self.settings.frpc_path.is_empty() {
+                    self.frpc.stop(conn_id);
+                    let _ = self.frpc.start(&self.settings.frpc_path, &conn_snap);
+                } else {
+                    let _ = self.frpc.reload(&self.settings.frpc_path, &conn_snap);
+                }
             }
         }
         let _ = save_settings(&self.settings);
@@ -491,19 +523,50 @@ impl AppData {
 
     pub fn delete_connection(&mut self, conn_id: &str) {
         self.frpc.stop(conn_id);
+        self.desired_running.remove(conn_id);
+        self.reconnect_failures.remove(conn_id);
+        self.server_reports.remove(conn_id);
+        self.server_errors.remove(conn_id);
+        let _ = save_ssh_secret(conn_id, "");
         self.settings.connections.retain(|c| c.id != conn_id);
         self.proxies_by_conn.remove(conn_id);
         if self.active_conn_filter.as_deref() == Some(conn_id) {
             self.active_conn_filter = None;
+        }
+        if self.selected_log_conn.as_deref() == Some(conn_id) {
+            self.selected_log_conn = self.settings.connections.first().map(|c| c.id.clone());
+            self.refresh_frpc_logs();
         }
         let _ = save_settings(&self.settings);
         self.rebuild_proxy_items();
         self.set_banner(true, "已删除服务器节点");
     }
 
+    /// 检查目标节点下是否已存在同名代理（编辑自身且未改名时通过 `exclude_name` 排除自己）
+    pub fn has_duplicate_proxy_name(
+        &self,
+        conn_id: &str,
+        name: &str,
+        exclude_name: Option<&str>,
+    ) -> bool {
+        self.proxies_by_conn
+            .get(conn_id)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|p| p.name == name && exclude_name != Some(p.name.as_str()))
+            })
+    }
+
     pub fn save_proxy(&mut self, conn_id: &str, proxy: ProxyConfig, original_name: Option<&str>) {
         if let Err(e) = proxy.validate() {
             self.set_banner(false, e.to_string());
+            return;
+        }
+        if self.has_duplicate_proxy_name(conn_id, &proxy.name, original_name) {
+            self.set_banner(
+                false,
+                format!("该节点下已存在同名代理「{}」，请更换名称", proxy.name),
+            );
             return;
         }
         let Some(conn) = self
@@ -679,5 +742,64 @@ impl AppData {
         }
         let _ = save_settings(&self.settings);
         self.rebuild_proxy_items();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_proxy(name: &str) -> ProxyConfig {
+        ProxyConfig {
+            name: name.into(),
+            proxy_type: ProxyType::Tcp,
+            local_ip: "127.0.0.1".into(),
+            local_port: 8080,
+            remote_port: Some(18080),
+            custom_domains: vec![],
+            use_compression: true,
+        }
+    }
+
+    #[test]
+    fn duplicate_proxy_name_detection_respects_self_and_node_boundary() {
+        let mut data = AppData {
+            settings: AppSettings::default(),
+            proxies_by_conn: HashMap::new(),
+            proxies: vec![],
+            active_conn_filter: None,
+            frpc: FrpcManager::new(),
+            listeners: vec![],
+            logs: vec![],
+            frpc_logs: vec![],
+            selected_log_conn: None,
+            status_banner: None,
+            banner_set_at: None,
+            update_info: None,
+            update_checked_msg: String::new(),
+            server_reports: HashMap::new(),
+            server_errors: HashMap::new(),
+            desired_running: HashSet::new(),
+            reconnect_failures: HashMap::new(),
+            latency_history: vec![],
+            online_history: vec![],
+            last_io_bytes: HashMap::new(),
+            last_io_time: None,
+            total_bps: 0,
+            total_session_bytes: 0,
+            traffic_history_kbps: vec![],
+            active_conns_by_port: HashMap::new(),
+        };
+        data.proxies_by_conn
+            .insert("c-1".into(), vec![sample_proxy("web"), sample_proxy("rdp")]);
+
+        // 新增同名代理必须拦截
+        assert!(data.has_duplicate_proxy_name("c-1", "web", None));
+        // 编辑自身且未改名允许
+        assert!(!data.has_duplicate_proxy_name("c-1", "web", Some("web")));
+        // 编辑 web 改名为已存在的 rdp 必须拦截
+        assert!(data.has_duplicate_proxy_name("c-1", "rdp", Some("web")));
+        // 不同服务器节点下允许同名
+        assert!(!data.has_duplicate_proxy_name("c-2", "web", None));
     }
 }

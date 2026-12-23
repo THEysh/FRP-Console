@@ -96,6 +96,7 @@ pub struct FrpConsoleApp {
     // 弹窗状态
     modal: ActiveModal,
     editing_proxy_orig: Option<String>,
+    editing_proxy_orig_conn: Option<String>,
     proxy_conn_id: String,
     proxy_type: ProxyType,
     p_name: Entity<InputState>,
@@ -226,6 +227,7 @@ impl FrpConsoleApp {
             search_input,
             modal: ActiveModal::None,
             editing_proxy_orig: None,
+            editing_proxy_orig_conn: None,
             proxy_conn_id: first_conn_id,
             proxy_type: ProxyType::Http,
             p_name,
