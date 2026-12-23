@@ -424,7 +424,9 @@ impl FrpConsoleApp {
                             },
                         ))),
                 )
-                .child(
+                .child({
+                    let download_snap = self.update_download.as_ref().map(|p| p.snapshot());
+                    let use_mirror = self.update_use_mirror;
                     div()
                         .p_2p5()
                         .rounded_md()
@@ -432,60 +434,210 @@ impl FrpConsoleApp {
                         .border_1()
                         .border_color(p.border_subtle)
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
                         .gap_2()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(p.text_secondary)
-                                .child(if let Some(ref info) = self.data.update_info {
-                                    format!(
-                                        "发现新版本 v{}（来源：{}）",
-                                        info.latest_version, info.source
-                                    )
-                                } else if !self.data.update_checked_msg.is_empty() {
-                                    self.data.update_checked_msg.clone()
-                                } else {
-                                    "优先通过雨云国内镜像检测，失败自动降级 GitHub Releases".into()
-                                }),
-                        )
-                        .child(
-                            div()
                                 .flex()
-                                .gap_1p5()
-                                .when_some(update_snap, |row, info| {
-                                    let dl = info.download_url.clone();
-                                    let ver = info.latest_version.clone();
-                                    let page = info.page_url.clone();
-                                    row.child(self.subtle_btn("open-dl-page", "发布页").on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Err(e) = open_url_in_browser(&page) {
-                                                this.data
-                                                    .set_banner(false, format!("打开失败: {}", e));
-                                                cx.notify();
-                                            }
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(if let Some(ref info) = self.data.update_info {
+                                            format!(
+                                                "发现新版本 v{}（来源：{}）",
+                                                info.latest_version, info.source
+                                            )
+                                        } else if !self.data.update_checked_msg.is_empty() {
+                                            self.data.update_checked_msg.clone()
+                                        } else {
+                                            "优先国内镜像加速下载，失败自动回退 GitHub Releases".into()
                                         }),
-                                    ))
-                                    .child(self.accent_btn("auto-install-upd", "一键下载安装").on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.download_and_install_update_async(
-                                                dl.clone(),
-                                                ver.clone(),
-                                                cx,
-                                            );
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when(download_snap.is_none(), |row| {
+                                            row.when_some(update_snap, |r, info| {
+                                                let dl = info.download_url.clone();
+                                                let ver = info.latest_version.clone();
+                                                let page = info.page_url.clone();
+                                                r.child(
+                                                    self.subtle_btn("open-dl-page", "发布页")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if let Err(e) =
+                                                                open_url_in_browser(&page)
+                                                            {
+                                                                this.data.set_banner(
+                                                                    false,
+                                                                    format!("打开失败: {}", e),
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    self.accent_btn(
+                                                        "auto-install-upd",
+                                                        "一键下载安装",
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.download_and_install_update_async(
+                                                            dl.clone(),
+                                                            ver.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                                )
+                                            })
+                                            .child(
+                                                self.subtle_btn("check-update", "检查更新")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.check_update_async(cx);
+                                                    })),
+                                            )
+                                        })
+                                        .when(download_snap.is_some(), |row| {
+                                            row.child(
+                                                self.danger_btn("cancel-upd-dl", "取消下载")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.cancel_update_download(cx);
+                                                    })),
+                                            )
                                         }),
-                                    ))
-                                })
-                                .child(self.subtle_btn("check-update", "检查更新").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.check_update_async(cx);
-                                    }),
-                                )),
-                        ),
-                )
+                                ),
+                        )
+                        // 下载线路选择（仅未下载时可切换）
+                        .when(download_snap.is_none(), |box_div| {
+                            box_div.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(p.border_subtle)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child("下载线路（国内推荐开启 GitHub 镜像加速）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_1()
+                                            .child(
+                                                if use_mirror {
+                                                    self.accent_btn("upd-route-mirror", "镜像加速")
+                                                } else {
+                                                    self.subtle_btn("upd-route-mirror", "镜像加速")
+                                                }
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.update_use_mirror = true;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                if !use_mirror {
+                                                    self.accent_btn(
+                                                        "upd-route-direct",
+                                                        "GitHub 直连",
+                                                    )
+                                                } else {
+                                                    self.subtle_btn(
+                                                        "upd-route-direct",
+                                                        "GitHub 直连",
+                                                    )
+                                                }
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.update_use_mirror = false;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            )
+                        })
+                        // 实时下载进度条 + 速率 + 已下载/总大小
+                        .when_some(download_snap, |box_div, (done, total, bps, stage)| {
+                            let ratio = if total > 0 {
+                                (done as f32 / total as f32).clamp(0.02, 1.0)
+                            } else if done > 0 {
+                                0.35
+                            } else {
+                                0.08
+                            };
+                            let (spd_num, spd_unit) = format_rate(bps);
+                            let pct_str = if total > 0 {
+                                format!(
+                                    "{:.1} / {:.1} MB · {} {} · {}%",
+                                    done as f64 / 1_048_576.0,
+                                    total as f64 / 1_048_576.0,
+                                    spd_num,
+                                    spd_unit,
+                                    ((done as f64 / total as f64) * 100.0).round() as u32
+                                )
+                            } else if done > 0 {
+                                format!(
+                                    "已下载 {:.1} MB · {} {}",
+                                    done as f64 / 1_048_576.0,
+                                    spd_num,
+                                    spd_unit
+                                )
+                            } else {
+                                "等待节点响应…".into()
+                            };
+                            box_div.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(p.border_subtle)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .text_color(p.text_secondary)
+                                                    .child(stage),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.cyan)
+                                                    .child(pct_str),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(p.border_subtle)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(ratio))
+                                                    .rounded_full()
+                                                    .bg(p.cyan),
+                                            ),
+                                    ),
+                            )
+                        })
+                })
                 .into_any_element(),
         );
 

@@ -7,7 +7,7 @@ Unicode true
 !define MUI_ICON "icon.ico"
 !define MUI_UNICON "icon.ico"
 !ifndef APP_VERSION
-  !define APP_VERSION "2.0.4"
+  !define APP_VERSION "2.0.5"
 !endif
 
 Name "${APP_NAME} ${APP_VERSION}"
@@ -26,6 +26,10 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 Section "Main"
+  ; 覆盖安装前先平滑结束正在托盘常驻的旧版进程，避免 frp-console.exe 被占用导致写入失败
+  nsExec::ExecToLog 'taskkill /F /IM ${EXE_NAME}'
+  Sleep 500
+
   SetOutPath "$INSTDIR"
   File "frp-console.exe"
 
@@ -39,6 +43,9 @@ Section "Main"
 SectionEnd
 
 Section "Uninstall"
+  nsExec::ExecToLog 'taskkill /F /IM ${EXE_NAME}'
+  Sleep 500
+
   Delete "$DESKTOP\${APP_NAME}.lnk"
   RMDir /r "$SMPROGRAMS\${APP_NAME}"
   Delete "$INSTDIR\${EXE_NAME}"

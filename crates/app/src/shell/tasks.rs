@@ -372,43 +372,104 @@ impl FrpConsoleApp {
         .detach();
     }
 
+    pub(super) fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref prog) = self.update_download {
+            prog.cancel();
+            cx.notify();
+        }
+    }
+
     pub(super) fn download_and_install_update_async(
         &mut self,
         url: String,
         version: String,
         cx: &mut Context<Self>,
     ) {
+        if self.update_download.is_some() {
+            return;
+        }
+        let progress = std::sync::Arc::new(DownloadProgress::new());
+        let use_mirror = self.update_use_mirror;
+        self.update_download = Some(progress.clone());
         self.busy_task = Some(format!("正在下载 v{} 安装包…", version));
-        self.data.set_banner(
-            true,
-            format!("正在后台下载 v{} 安装包，完成后自动拉起安装…", version),
-        );
         cx.notify();
+
+        // 下载期间每 150ms 刷新一次进度条与实时速率，下载结束后自动退出
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.update_download.is_some() {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| {
             let ver_bg = version.clone();
+            let prog_bg = progress.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { download_and_launch_update(&url, &ver_bg) })
+                .spawn(async move {
+                    download_and_launch_update_with_progress(&url, &ver_bg, use_mirror, prog_bg)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.update_download = None;
                 this.busy_task = None;
                 match res {
-                    Ok(path) => {
+                    Ok(DownloadOutcome::Completed(path)) => {
+                        let is_win_exe = cfg!(windows)
+                            && path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
                         this.data.set_banner(
                             true,
                             format!(
-                                "v{} 安装包已下载并启动安装向导（{}）",
+                                "v{} 安装包已就绪并启动安装向导（{}）{}",
                                 version,
                                 path.file_name()
                                     .and_then(|n| n.to_str())
-                                    .unwrap_or("installer")
+                                    .unwrap_or("installer"),
+                                if is_win_exe {
+                                    "，程序即将自动关闭以完成覆盖安装"
+                                } else {
+                                    ""
+                                }
                             ),
                         );
+                        if is_win_exe {
+                            // 释放 frp-console.exe 文件句柄，避免覆盖安装时提示文件被占用
+                            this.data.stop_all_tunnels();
+                            cx.spawn(async move |_, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(500))
+                                    .await;
+                                cx.update(|cx| cx.quit());
+                            })
+                            .detach();
+                        }
+                    }
+                    Ok(DownloadOutcome::Cancelled) => {
+                        this.data.set_banner(true, "已取消下载更新");
                     }
                     Err(e) => {
                         this.data.set_banner(
                             false,
-                            format!("下载安装失败（可点发布页手动下载）: {}", e),
+                            format!("下载安装失败（可切换线路或点发布页手动下载）：{:#}", e),
                         );
                     }
                 }

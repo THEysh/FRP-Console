@@ -24,7 +24,10 @@ use frp_core::{
         inspect_remote_gateway, install_caddy_over_ssh, open_system_ssh_terminal,
         render_external_gateway_snippet, sync_caddy_over_ssh,
     },
-    updater::{check_for_update, download_and_launch_update},
+    updater::{
+        DownloadOutcome, DownloadProgress, check_for_update,
+        download_and_launch_update_with_progress,
+    },
 };
 use gpui_kit::{
     component::{
@@ -90,6 +93,8 @@ pub struct FrpConsoleApp {
     selected_server_idx: Option<usize>,
     busy_task: Option<String>,
     launch_at_login: bool,
+    update_use_mirror: bool,
+    update_download: Option<std::sync::Arc<DownloadProgress>>,
     data: AppData,
     search_input: Entity<InputState>,
 
@@ -223,6 +228,8 @@ impl FrpConsoleApp {
             },
             busy_task: None,
             launch_at_login,
+            update_use_mirror: true,
+            update_download: None,
             data,
             search_input,
             modal: ActiveModal::None,
