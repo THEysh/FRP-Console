@@ -174,7 +174,7 @@ jobs:
 
   build-macos:
     name: macOS (arm64 + x64)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -187,9 +187,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-universal
+          key: macos-intel-universal
 
-      - name: Run clippy & unit tests (arm64 native)
+      - name: Run clippy & unit tests
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
