@@ -170,6 +170,13 @@ fn apply_process_window_icon() {
 #[cfg(not(windows))]
 fn apply_process_window_icon() {}
 
+static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// 当前主窗口是否处于最小化托盘后台常驻状态（用于放宽后台探测频率以降低 CPU 开销）
+pub fn is_window_hidden() -> bool {
+    WINDOW_HIDDEN.load(Ordering::Relaxed)
+}
+
 #[cfg(windows)]
 static HIDDEN_HWNDS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
 
@@ -184,6 +191,7 @@ fn hide_main_windows() {
             hidden.push(hwnd as isize);
         }
     });
+    WINDOW_HIDDEN.store(true, Ordering::Relaxed);
 }
 
 #[cfg(not(windows))]
@@ -195,6 +203,7 @@ fn restore_main_windows() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     };
+    WINDOW_HIDDEN.store(false, Ordering::Relaxed);
     let mut hidden = HIDDEN_HWNDS.lock().unwrap_or_else(|e| e.into_inner());
     if !hidden.is_empty() {
         for raw in hidden.drain(..) {

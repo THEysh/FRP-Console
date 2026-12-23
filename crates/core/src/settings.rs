@@ -358,7 +358,7 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// 配置或取消 Windows 开机自启（HKCU\...\Run，无需管理员权限）
+/// 配置或取消开机自启（Windows: HKCU Run / macOS: LaunchAgents / Linux: XDG autostart，均无需管理员权限）
 pub fn set_launch_at_login(enabled: bool) -> Result<()> {
     #[cfg(windows)]
     {
@@ -383,14 +383,58 @@ pub fn set_launch_at_login(enabled: bool) -> Result<()> {
                 .output();
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let plist = dirs::home_dir()
+            .context("无法定位用户目录")?
+            .join("Library")
+            .join("LaunchAgents")
+            .join("cn.theysh.frp-console.plist");
+        if enabled {
+            let exe = std::env::current_exe().context("获取当前可执行文件路径失败")?;
+            let body = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>cn.theysh.frp-console</string>
+  <key>ProgramArguments</key><array><string>{}</string></array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+"#,
+                exe.display()
+            );
+            write_atomic(&plist, body.as_bytes())?;
+        } else if plist.exists() {
+            let _ = fs::remove_file(&plist);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let desktop = dirs::config_dir()
+            .context("无法定位 XDG 配置目录")?
+            .join("autostart")
+            .join("frp-console.desktop");
+        if enabled {
+            let exe = std::env::current_exe().context("获取当前可执行文件路径失败")?;
+            let body = format!(
+                "[Desktop Entry]\nType=Application\nName=FRP Console\nExec={}\nX-GNOME-Autostart-enabled=true\n",
+                exe.display()
+            );
+            write_atomic(&desktop, body.as_bytes())?;
+        } else if desktop.exists() {
+            let _ = fs::remove_file(&desktop);
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = enabled;
     }
     Ok(())
 }
 
-/// 查询当前是否已写入 Windows 开机自启
+/// 查询当前是否已开启开机自启（跨平台）
 pub fn is_launch_at_login_enabled() -> bool {
     #[cfg(windows)]
     {
@@ -404,7 +448,24 @@ pub fn is_launch_at_login_enabled() -> bool {
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir()
+            .map(|h| {
+                h.join("Library")
+                    .join("LaunchAgents")
+                    .join("cn.theysh.frp-console.plist")
+                    .is_file()
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dirs::config_dir()
+            .map(|c| c.join("autostart").join("frp-console.desktop").is_file())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         false
     }

@@ -5,8 +5,9 @@ impl FrpConsoleApp {
         let p = self.palette();
         let data_path = data_dir();
         let data_path_str = data_path.display().to_string();
+        let frpc_bin_label = if cfg!(windows) { "frpc.exe" } else { "frpc" };
         let frpc_path_str = if self.data.settings.frpc_path.is_empty() {
-            "未检测到 frpc.exe".to_string()
+            format!("未检测到 {}", frpc_bin_label)
         } else {
             self.data.settings.frpc_path.clone()
         };
@@ -120,8 +121,14 @@ impl FrpConsoleApp {
                         .into_any_element(),
                 ))
                 .child(row_item(
-                    "Windows 开机自启",
-                    "写入 HKCU\\...\\Run，无需管理员权限".into(),
+                    "开机自启",
+                    if cfg!(windows) {
+                        "写入 HKCU\\...\\Run，无需管理员权限".into()
+                    } else if cfg!(target_os = "macos") {
+                        "写入 ~/Library/LaunchAgents，登录自动启动".into()
+                    } else {
+                        "写入 ~/.config/autostart，桌面登录自动启动".into()
+                    },
                     self.toggle_switch("sw-autostart", self.launch_at_login)
                         .on_click(cx.listener(|this, _, _, cx| {
                             let next = !this.launch_at_login;
@@ -133,9 +140,9 @@ impl FrpConsoleApp {
                                     this.data.set_banner(
                                         true,
                                         if next {
-                                            "已开启 Windows 开机自启"
+                                            "已开启开机自启"
                                         } else {
-                                            "已关闭 Windows 开机自启"
+                                            "已关闭开机自启"
                                         },
                                     );
                                 }
@@ -149,15 +156,23 @@ impl FrpConsoleApp {
                 ))
                 .child(row_item(
                     "关闭窗口最小化到托盘",
-                    "点 X 后隐藏至系统托盘继续后台穿透，右键托盘彻底退出".into(),
+                    if cfg!(windows) {
+                        "点 X 后隐藏至系统托盘继续后台穿透，自动降低后台探测开销".into()
+                    } else {
+                        "当前系统按原生窗口行为关闭（托盘隐藏为 Windows 专属）".into()
+                    },
                     div()
                         .px_2()
                         .py_0p5()
                         .rounded_sm()
-                        .bg(p.emerald.opacity(0.14))
+                        .bg(if cfg!(windows) {
+                            p.emerald.opacity(0.14)
+                        } else {
+                            p.elevated
+                        })
                         .text_xs()
-                        .text_color(p.emerald)
-                        .child("已启用")
+                        .text_color(if cfg!(windows) { p.emerald } else { p.text_muted })
+                        .child(if cfg!(windows) { "已启用" } else { "原生行为" })
                         .into_any_element(),
                 ))
                 .into_any_element(),
@@ -275,7 +290,10 @@ impl FrpConsoleApp {
                                                 } else {
                                                     this.data.set_banner(
                                                         false,
-                                                        "未找到 frpc.exe，请放入 resources/frpc/ 目录",
+                                                        format!(
+                                                            "未找到 {}，请放入 resources/frpc/ 目录",
+                                                            if cfg!(windows) { "frpc.exe" } else { "frpc" }
+                                                        ),
                                                     );
                                                 }
                                                 cx.notify();
@@ -385,7 +403,13 @@ impl FrpConsoleApp {
                                             div()
                                                 .text_xs()
                                                 .text_color(p.text_muted)
-                                                .child("Rust · GPUI DirectX 11 · 原生托盘 · Job Object"),
+                                                .child(if cfg!(windows) {
+                                                    "Rust · GPUI DirectX 11 · 原生托盘 · Job Object"
+                                                } else if cfg!(target_os = "macos") {
+                                                    "Rust · GPUI Metal · 菜单栏托盘 · macOS 原生"
+                                                } else {
+                                                    "Rust · GPUI Vulkan · Wayland / X11 原生"
+                                                }),
                                         ),
                                 ),
                         )

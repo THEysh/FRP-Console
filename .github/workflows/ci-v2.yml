@@ -173,53 +173,40 @@ jobs:
             dist/FRP-Console-*-linux-x86_64.tar.gz
 
   build-macos:
-    name: macOS (${{ matrix.arch }})
+    name: macOS (arm64 + x64)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            rust_target: aarch64-apple-darwin
-            frp_arch: darwin_arm64
-          - arch: x64
-            rust_target: x86_64-apple-darwin
-            frp_arch: darwin_amd64
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable (${{ matrix.rust_target }})
+      - name: Install Rust stable (arm64 + x64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
           components: clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.arch }}
+          key: macos-universal
 
-      - name: Run unit tests (arm64 native)
-        if: matrix.arch == 'arm64'
+      - name: Run clippy & unit tests (arm64 native)
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build macOS release binary (${{ matrix.arch }})
-        run: cargo build --release --target ${{ matrix.rust_target }} -p frp-console
+      - name: Build macOS release binaries (arm64 + x64)
+        run: |
+          cargo build --release --target aarch64-apple-darwin -p frp-console
+          cargo build --release --target x86_64-apple-darwin -p frp-console
 
-      - name: Bundle FRP Console.app and create .dmg
+      - name: Bundle FRP Console.app and create arm64 + x64 DMGs
         shell: bash
         run: |
           set -euo pipefail
           VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
-          mkdir -p dist frp_tmp icon.iconset
-          curl -fsSL "https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_${FRP_VERSION}_${{ matrix.frp_arch }}.tar.gz" -o frp.tar.gz
-          tar -xzf frp.tar.gz -C frp_tmp
-          FRPC_BIN="frp_tmp/frp_${FRP_VERSION}_${{ matrix.frp_arch }}/frpc"
-          chmod +x "$FRPC_BIN"
+          mkdir -p dist icon.iconset
 
-          # Generate .icns from assets/icon.png
+          # Generate .icns from assets/icon.png once
           for sz in 16 32 128 256 512; do
             sips -z $sz $sz assets/icon.png --out "icon.iconset/icon_${sz}x${sz}.png" >/dev/null
             sz2=$((sz * 2))
@@ -229,14 +216,24 @@ jobs:
           done
           iconutil -c icns icon.iconset -o AppIcon.icns
 
-          APP_DIR="dist/dmg_stage/FRP Console.app"
-          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources/frpc"
-          cp "target/${{ matrix.rust_target }}/release/frp-console" "${APP_DIR}/Contents/MacOS/frp-console"
-          chmod +x "${APP_DIR}/Contents/MacOS/frp-console"
-          cp "$FRPC_BIN" "${APP_DIR}/Contents/Resources/frpc/frpc"
-          cp AppIcon.icns "${APP_DIR}/Contents/Resources/AppIcon.icns"
+          build_dmg() {
+            local ARCH="$1"
+            local RUST_TARGET="$2"
+            local FRP_ARCH="$3"
+            local STAGE="dist/dmg_stage_${ARCH}"
+            local APP_DIR="${STAGE}/FRP Console.app"
+            rm -rf "${STAGE}" "frp_tmp_${ARCH}"
+            mkdir -p "frp_tmp_${ARCH}" "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources/frpc"
 
-          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+            curl -fsSL "https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_${FRP_VERSION}_${FRP_ARCH}.tar.gz" -o "frp_${ARCH}.tar.gz"
+            tar -xzf "frp_${ARCH}.tar.gz" -C "frp_tmp_${ARCH}"
+            cp "target/${RUST_TARGET}/release/frp-console" "${APP_DIR}/Contents/MacOS/frp-console"
+            chmod +x "${APP_DIR}/Contents/MacOS/frp-console"
+            cp "frp_tmp_${ARCH}/frp_${FRP_VERSION}_${FRP_ARCH}/frpc" "${APP_DIR}/Contents/Resources/frpc/frpc"
+            chmod +x "${APP_DIR}/Contents/Resources/frpc/frpc"
+            cp AppIcon.icns "${APP_DIR}/Contents/Resources/AppIcon.icns"
+
+            cat > "${APP_DIR}/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -254,21 +251,25 @@ jobs:
           </plist>
           EOF
 
-          codesign --force --deep --sign - "${APP_DIR}" || true
-          ln -s /Applications dist/dmg_stage/Applications
-          hdiutil create -volname "FRP Console ${VER}" -srcfolder dist/dmg_stage -ov -format UDZO "dist/FRP-Console-${VER}-mac-${{ matrix.arch }}.dmg"
+            codesign --force --deep --sign - "${APP_DIR}" || true
+            ln -s /Applications "${STAGE}/Applications"
+            hdiutil create -volname "FRP Console ${VER}" -srcfolder "${STAGE}" -ov -format UDZO "dist/FRP-Console-${VER}-mac-${ARCH}.dmg"
+          }
+
+          build_dmg "arm64" "aarch64-apple-darwin" "darwin_arm64"
+          build_dmg "x64" "x86_64-apple-darwin" "darwin_amd64"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-macos-${{ matrix.arch }}
-          path: dist/FRP-Console-*-mac-${{ matrix.arch }}.dmg
+          name: release-macos
+          path: dist/FRP-Console-*-mac-*.dmg
 
-      - name: Attach macOS DMG to GitHub Release (on v2.* tags)
+      - name: Attach macOS DMGs to GitHub Release (on v2.* tags)
         if: startsWith(github.ref, 'refs/tags/v2.')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/FRP-Console-*-mac-${{ matrix.arch }}.dmg
+          files: dist/FRP-Console-*-mac-*.dmg
 
   publish-release:
     name: Publish GitHub Release (Win + Linux)

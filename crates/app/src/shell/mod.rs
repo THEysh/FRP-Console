@@ -158,12 +158,28 @@ impl FrpConsoleApp {
         let s_token =
             cx.new(|cx| InputState::new(window, cx).placeholder("留空自动从服务器读取 / 部署时生成"));
 
+        // 仅在对应弹窗打开时响应输入变化，避免关闭弹窗后光标闪烁触发无意义整窗重绘
         let sub = cx.observe(&search_input, |_, _, cx| cx.notify());
-        let sub_pn = cx.observe(&p_name, |_, _, cx| cx.notify());
-        let sub_pip = cx.observe(&p_local_ip, |_, _, cx| cx.notify());
-        let sub_pp = cx.observe(&p_local_port, |_, _, cx| cx.notify());
+        let sub_pn = cx.observe(&p_name, |this, _, cx| {
+            if this.modal == ActiveModal::ProxyEditor {
+                cx.notify();
+            }
+        });
+        let sub_pip = cx.observe(&p_local_ip, |this, _, cx| {
+            if this.modal == ActiveModal::ProxyEditor {
+                cx.notify();
+            }
+        });
+        let sub_pp = cx.observe(&p_local_port, |this, _, cx| {
+            if this.modal == ActiveModal::ProxyEditor {
+                cx.notify();
+            }
+        });
         // 注意：InputState 光标闪烁与失焦也会触发 observe；仅在域名文本真正变化时才清除 DNS 检测结果！
         let sub_pt = cx.observe(&p_target, |this, state, cx| {
+            if this.modal != ActiveModal::ProxyEditor {
+                return;
+            }
             let cur_dom = state
                 .read(cx)
                 .value()
@@ -179,7 +195,11 @@ impl FrpConsoleApp {
             }
             cx.notify();
         });
-        let sub_sh = cx.observe(&s_host, |_, _, cx| cx.notify());
+        let sub_sh = cx.observe(&s_host, |this, _, cx| {
+            if this.modal == ActiveModal::ServerEditor {
+                cx.notify();
+            }
+        });
         let first_conn_id = data
             .settings
             .connections
@@ -230,13 +250,21 @@ impl FrpConsoleApp {
             _subscriptions: vec![sub, sub_pn, sub_pip, sub_pp, sub_pt, sub_sh],
         };
 
-        // 后台静默定时三层探测（间隔跟随设置里的 poll_interval_secs）
+        // 后台静默定时三层探测（窗口隐藏至托盘时自动放宽间隔至 15s+ 并跳过 netstat，降低后台开销）
         cx.spawn(async move |this, cx| {
             loop {
-                let secs = this
+                let base_secs = this
                     .update(cx, |this, _| this.data.settings.poll_interval_secs.clamp(3, 60))
                     .unwrap_or(5);
-                cx.background_executor().timer(Duration::from_secs(secs)).await;
+                let hidden = crate::is_window_hidden();
+                let wait_secs = if hidden {
+                    (base_secs * 3).max(15)
+                } else {
+                    base_secs
+                };
+                cx.background_executor()
+                    .timer(Duration::from_secs(wait_secs))
+                    .await;
                 let snapshot = this
                     .update(cx, |this, cx| {
                         this.data.sample_traffic();
@@ -245,7 +273,9 @@ impl FrpConsoleApp {
                             cx.notify();
                         }
                         if this.data.proxies.is_empty() {
-                            cx.notify();
+                            if !crate::is_window_hidden() {
+                                cx.notify();
+                            }
                             return None;
                         }
                         this.data.rebuild_proxy_items();
@@ -259,17 +289,24 @@ impl FrpConsoleApp {
                 let Some((conns, proxies)) = snapshot else {
                     continue;
                 };
+                let skip_netstat = crate::is_window_hidden();
                 let (results, conn_counts) = cx
                     .background_executor()
                     .spawn(async move {
                         let health = probe_all_in_background(conns, proxies);
-                        let counts = count_established_by_local_port();
+                        let counts = if skip_netstat {
+                            None
+                        } else {
+                            Some(count_established_by_local_port())
+                        };
                         (health, counts)
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     apply_health_results(&mut this.data.proxies, &results);
-                    this.data.active_conns_by_port = conn_counts;
+                    if let Some(counts) = conn_counts {
+                        this.data.active_conns_by_port = counts;
+                    }
                     record_health_sample(&mut this.data);
                     cx.notify();
                 });
@@ -477,7 +514,7 @@ impl FrpConsoleApp {
                                     .child("FRP Console"),
                             ),
                     )
-                    .child(div().w(px(360.0)).child(Input::new(&self.search_input).small()))
+                    .child(div().w(px(300.0)).child(Input::new(&self.search_input).small()))
                     .child(
                         self.ghost_btn("tb-theme", if self.dark_mode { "浅色" } else { "深色" })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -625,7 +662,13 @@ impl FrpConsoleApp {
                     .child(format!("v{}", env!("CARGO_PKG_VERSION")))
                     .child(format!("节点 {}", self.data.settings.connections.len()))
                     .child(format!("代理 {}", self.data.proxies.len()))
-                    .child("DirectX 11 GPU · 原生托盘"),
+                    .child(if cfg!(windows) {
+                        "DirectX 11 GPU · 原生托盘"
+                    } else if cfg!(target_os = "macos") {
+                        "Metal GPU · 菜单栏托盘"
+                    } else {
+                        "Vulkan GPU · 原生桌面"
+                    }),
             )
             .child(
                 div()
@@ -701,13 +744,25 @@ fn probe_all_in_background(
             rt_maps.insert(conn.id.clone(), m);
         }
     }
-    let mut out = HashMap::new();
-    for item in &proxies {
-        if let Some(conn) = conns.iter().find(|c| c.id == item.connection_id) {
-            let st = check_proxy_health(item, conn, rt_maps.get(&conn.id));
-            out.insert((item.connection_id.clone(), item.name.clone()), st);
+    // 并行探测所有代理：即使有多条代理超时，总耗时也严格收敛在单次超时上限内
+    let mut out = HashMap::with_capacity(proxies.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(proxies.len());
+        for item in &proxies {
+            if let Some(conn) = conns.iter().find(|c| c.id == item.connection_id) {
+                let rt = rt_maps.get(&conn.id);
+                handles.push(scope.spawn(move || {
+                    let st = check_proxy_health(item, conn, rt);
+                    ((item.connection_id.clone(), item.name.clone()), st)
+                }));
+            }
         }
-    }
+        for h in handles {
+            if let Ok((k, v)) = h.join() {
+                out.insert(k, v);
+            }
+        }
+    });
     out
 }
 
