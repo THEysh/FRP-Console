@@ -263,12 +263,43 @@ impl FrpConsoleApp {
     }
 
     pub(super) fn submit_server_modal(&mut self, cx: &mut Context<Self>) {
-        let host = self.s_host.read(cx).value().trim().to_string();
-        if host.is_empty() {
-            self.server_modal_error = Some("服务器地址不能为空，请填写公网 IP 或域名".into());
+        let host_raw = self.s_host.read(cx).value().trim().to_string();
+        let host = host_raw
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string();
+        if host.is_empty() || host.contains(char::is_whitespace) {
+            self.server_modal_error = Some("服务器地址无效，请填写公网 IP 或域名（不含空格）".into());
             cx.notify();
             return;
         }
+        let ssh_port_raw = self.s_ssh_port.read(cx).value().trim().to_string();
+        let ssh_port: u16 = if ssh_port_raw.is_empty() {
+            22
+        } else {
+            match ssh_port_raw.parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => {
+                    self.server_modal_error = Some("SSH 端口必须是 1~65535 之间的数字".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let frp_port_raw = self.s_frp_port.read(cx).value().trim().to_string();
+        let frp_port: u16 = if frp_port_raw.is_empty() {
+            7000
+        } else {
+            match frp_port_raw.parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => {
+                    self.server_modal_error = Some("FRP 端口必须是 1~65535 之间的数字".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         self.server_modal_error = None;
         let name_raw = self.s_name.read(cx).value().trim().to_string();
         let name = if name_raw.is_empty() {
@@ -276,7 +307,6 @@ impl FrpConsoleApp {
         } else {
             name_raw
         };
-        let ssh_port: u16 = self.s_ssh_port.read(cx).value().trim().parse().unwrap_or(22);
         let ssh_user_raw = self.s_ssh_user.read(cx).value().trim().to_string();
         let ssh_user = if ssh_user_raw.is_empty() {
             "root".to_string()
@@ -284,13 +314,6 @@ impl FrpConsoleApp {
             ssh_user_raw
         };
         let ssh_pass = self.s_ssh_pass.read(cx).value().to_string();
-        let frp_port: u16 = self
-            .s_frp_port
-            .read(cx)
-            .value()
-            .trim()
-            .parse()
-            .unwrap_or(7000);
         let auth_token = self.s_token.read(cx).value().trim().to_string();
 
         let existing = self.editing_server_id.as_ref().and_then(|id| {
@@ -460,17 +483,40 @@ impl FrpConsoleApp {
                     .to_string();
                 let lport_for_copy = cur_lport.clone();
 
+                // 识别常见非网页 TCP 协议端口，防止误选 HTTP/HTTPS 导致 502 公网异常
+                let non_http_port_hint: Option<&'static str> = if is_domain {
+                    match cur_lport.parse::<u16>().ok() {
+                        Some(3389) => Some("3389 是 Windows 远程桌面 (RDP) 协议，无法走 HTTP/HTTPS，请改用「TCP · 端口直连」（域名可直接用 域名:远端端口 连接）"),
+                        Some(22) => Some("22 是 SSH 协议，无法走 HTTP/HTTPS，请改用「TCP · 端口直连」"),
+                        Some(3306) => Some("3306 是 MySQL 数据库协议，请改用「TCP · 端口直连」"),
+                        Some(5432) => Some("5432 是 PostgreSQL 数据库协议，请改用「TCP · 端口直连」"),
+                        Some(6379) => Some("6379 是 Redis 协议，请改用「TCP · 端口直连」"),
+                        Some(27017) => Some("27017 是 MongoDB 协议，请改用「TCP · 端口直连」"),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
                 Some(
                     div()
+                        .id("modal-proxy-backdrop")
+                        .occlude()
                         .absolute()
                         .inset_0()
                         .bg(hsla(0.0, 0.0, 0.0, 0.56))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(
                             div()
+                                .id("modal-proxy-card")
                                 .w(px(520.0))
+                                .max_h(relative(0.92))
+                                .overflow_y_scroll()
                                 .p_5()
                                 .rounded_xl()
                                 .bg(p.surface)
@@ -550,9 +596,41 @@ impl FrpConsoleApp {
                                                 } else {
                                                     self.subtle_btn(("pt-btn", i), label)
                                                 };
-                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                b.on_click(cx.listener(move |this, _, window, cx| {
+                                                    let was_domain = matches!(
+                                                        this.proxy_type,
+                                                        ProxyType::Http | ProxyType::Https
+                                                    );
+                                                    let now_domain = matches!(
+                                                        pt_c,
+                                                        ProxyType::Http | ProxyType::Https
+                                                    );
+                                                    if was_domain != now_domain {
+                                                        let cur = this
+                                                            .p_target
+                                                            .read(cx)
+                                                            .value()
+                                                            .trim()
+                                                            .to_string();
+                                                        let mismatch = if now_domain {
+                                                            cur.parse::<u16>().is_ok()
+                                                        } else {
+                                                            !cur.is_empty()
+                                                                && cur.parse::<u16>().is_err()
+                                                        };
+                                                        if mismatch {
+                                                            this.p_target.update(cx, |s, cx| {
+                                                                s.set_value(
+                                                                    String::new(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    }
                                                     this.proxy_type = pt_c.clone();
                                                     this.proxy_dns_result = None;
+                                                    this.proxy_modal_error = None;
                                                     cx.notify();
                                                 }))
                                             }),
@@ -572,7 +650,63 @@ impl FrpConsoleApp {
                                                 } else {
                                                     "端口直连：无需域名与备案，直接通过 服务器IP:远端端口 访问（本地网页、SSH、远程桌面、游戏服均通用）。"
                                                 }),
-                                        ),
+                                        )
+                                        .when_some(non_http_port_hint, |col, hint| {
+                                            col.child(
+                                                div()
+                                                    .px_2p5()
+                                                    .py_2()
+                                                    .rounded_md()
+                                                    .bg(p.amber.opacity(0.12))
+                                                    .border_1()
+                                                    .border_color(p.amber.opacity(0.45))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .text_xs()
+                                                            .text_color(p.amber)
+                                                            .child(hint),
+                                                    )
+                                                    .child(
+                                                        self.accent_btn(
+                                                            "switch-to-tcp-hint",
+                                                            "切为 TCP",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                let cur = this
+                                                                    .p_target
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .trim()
+                                                                    .to_string();
+                                                                if !cur.is_empty()
+                                                                    && cur.parse::<u16>().is_err()
+                                                                {
+                                                                    this.p_target.update(
+                                                                        cx,
+                                                                        |s, cx| {
+                                                                            s.set_value(
+                                                                                String::new(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }
+                                                                this.proxy_type = ProxyType::Tcp;
+                                                                this.proxy_dns_result = None;
+                                                                this.proxy_modal_error = None;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -861,15 +995,23 @@ impl FrpConsoleApp {
             }
             ActiveModal::ServerEditor => Some(
                 div()
+                    .id("modal-server-backdrop")
+                    .occlude()
                     .absolute()
                     .inset_0()
                     .bg(hsla(0.0, 0.0, 0.0, 0.58))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
                         div()
+                            .id("modal-server-card")
                             .w(px(480.0))
+                            .max_h(relative(0.92))
+                            .overflow_y_scroll()
                             .p_5()
                             .rounded_xl()
                             .bg(p.surface)

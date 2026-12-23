@@ -879,6 +879,8 @@ impl Render for FrpConsoleApp {
                         .justify_center()
                         .child(
                             div()
+                                .id("toast-card")
+                                .occlude()
                                 .max_w(px(560.0))
                                 .px_3p5()
                                 .py_2()
@@ -886,6 +888,7 @@ impl Render for FrpConsoleApp {
                                 .bg(p.elevated)
                                 .border_1()
                                 .border_color(accent.opacity(0.45))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .flex()
                                 .items_center()
                                 .gap_3()
