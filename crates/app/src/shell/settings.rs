@@ -486,7 +486,7 @@ impl FrpConsoleApp {
                                                 .child(
                                                     self.accent_btn(
                                                         "auto-install-upd",
-                                                        "一键下载安装",
+                                                        "一键静默更新",
                                                     )
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.download_and_install_update_async(

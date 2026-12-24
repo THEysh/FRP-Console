@@ -438,25 +438,24 @@ impl FrpConsoleApp {
                                 .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
                         this.data.set_banner(
                             true,
-                            format!(
-                                "v{} 安装包已就绪并启动安装向导（{}）{}",
-                                version,
-                                path.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("installer"),
-                                if is_win_exe {
-                                    "，程序即将自动关闭以完成覆盖安装"
-                                } else {
-                                    ""
-                                }
-                            ),
+                            if is_win_exe {
+                                format!("v{} 下载完成，正在静默覆盖安装并自动重启…", version)
+                            } else {
+                                format!(
+                                    "v{} 安装包已下载（{}）",
+                                    version,
+                                    path.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("installer")
+                                )
+                            },
                         );
                         if is_win_exe {
-                            // 释放 frp-console.exe 文件句柄，避免覆盖安装时提示文件被占用
+                            // 立即停止隧道并退出旧版进程，让静默安装器无障碍覆盖文件并自动重启新版
                             this.data.stop_all_tunnels();
                             cx.spawn(async move |_, cx| {
                                 cx.background_executor()
-                                    .timer(Duration::from_millis(500))
+                                    .timer(Duration::from_millis(250))
                                     .await;
                                 cx.update(|cx| cx.quit());
                             })

@@ -374,14 +374,24 @@ pub fn download_and_launch_update_with_progress(
         anyhow::bail!("{}", last_err);
     }
 
-    progress.set_stage("下载完成，正在启动安装向导…");
+    progress.set_stage(if cfg!(windows) {
+        "下载完成，正在静默覆盖安装并自动重启…"
+    } else {
+        "下载完成，正在打开安装包…"
+    });
 
     #[cfg(windows)]
     {
         if filename.to_ascii_lowercase().ends_with(".exe") {
-            std::process::Command::new(&dest)
-                .spawn()
-                .context("拉起安装程序失败")?;
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new(&dest);
+            // /S 静默覆盖安装（无向导弹窗），完成后由 NSIS IfSilent 自动重新拉起新版主程序
+            cmd.arg("/S");
+            if let Some(install_dir) = detect_install_dir_for_overwrite() {
+                // NSIS 规范要求 /D= 必须是最后一个参数且路径外不加引号
+                cmd.raw_arg(format!("/D={}", install_dir.display()));
+            }
+            cmd.spawn().context("拉起静默更新安装程序失败")?;
         } else {
             let _ = crate::settings::open_dir_in_explorer(&dir);
         }
@@ -399,6 +409,24 @@ pub fn download_and_launch_update_with_progress(
     }
 
     Ok(DownloadOutcome::Completed(dest))
+}
+
+/// 判断当前可执行文件目录是否为正式安装目录（排除本地开发 `target/release` 或 `target/debug`）
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_dev_build_dir(dir: &std::path::Path) -> bool {
+    let s = dir.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+    s.ends_with("/target/release") || s.ends_with("/target/debug")
+}
+
+#[cfg(windows)]
+fn detect_install_dir_for_overwrite() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    if is_dev_build_dir(&dir) {
+        None
+    } else {
+        Some(dir)
+    }
 }
 
 #[cfg(test)]
@@ -439,5 +467,18 @@ mod tests {
         p.cancel();
         assert!(p.is_cancelled());
         assert!(p.stage_text().contains("取消"));
+    }
+
+    #[test]
+    fn dev_build_dir_detection_protects_target_folder() {
+        assert!(is_dev_build_dir(std::path::Path::new(
+            r"C:\Users\Administrator\project\FRP-Console-v2\target\release"
+        )));
+        assert!(is_dev_build_dir(std::path::Path::new(
+            r"C:\Users\Administrator\project\FRP-Console-v2\target\debug"
+        )));
+        assert!(!is_dev_build_dir(std::path::Path::new(
+            r"C:\Users\Administrator\AppData\Local\Programs\FRP-Console-v2"
+        )));
     }
 }

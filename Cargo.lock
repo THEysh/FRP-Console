@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "frp-console"
-version = "2.0.6"
+version = "2.0.7"
 dependencies = [
  "frp-core",
  "gpui-kit",
@@ -2060,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "frp-core"
-version = "2.0.6"
+version = "2.0.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
