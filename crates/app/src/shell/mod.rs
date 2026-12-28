@@ -1,8 +1,10 @@
 mod discovery;
+mod inspector;
 mod logs;
 mod modals;
 mod proxies;
 mod server;
+mod server_modal;
 mod settings;
 mod tasks;
 

@@ -54,8 +54,13 @@ impl Default for AppSettings {
     }
 }
 
-/// 获取 v2 独立数据目录（Windows: `%LOCALAPPDATA%\frp-console-v2`）
+/// 获取应用数据目录（优先环境变量 `FRP_CONSOLE_DATA_DIR` 供隔离测试，默认 Windows `%LOCALAPPDATA%\frp-console-v2`）
 pub fn data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("FRP_CONSOLE_DATA_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
     if let Some(base) = dirs::data_local_dir() {
         return base.join("frp-console-v2");
     }
@@ -145,17 +150,27 @@ pub fn discover_frpc_binary() -> Option<String> {
     None
 }
 
-/// 原子写文件（写临时文件后 rename，防断电/崩溃写坏配置）
+/// 原子写文件（写独立临时文件后替换，防断电/崩溃或并发写坏配置）
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("创建目录失败: {}", parent.display()))?;
     }
-    let tmp = path.with_extension("tmp");
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp = path.with_file_name(format!("{}.{}.tmp", file_name, std::process::id()));
     fs::write(&tmp, content).with_context(|| format!("写入临时文件失败: {}", tmp.display()))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    if fs::rename(&tmp, path).is_err() {
+        // Windows 下目标文件已存在时 rename 会失败：先删旧再替换；若仍失败则清理临时文件
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("原子替换文件失败: {}", path.display()));
+        }
     }
-    fs::rename(&tmp, path).with_context(|| format!("原子替换文件失败: {}", path.display()))?;
     Ok(())
 }
 

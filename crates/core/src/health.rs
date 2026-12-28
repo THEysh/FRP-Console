@@ -233,12 +233,25 @@ pub fn check_proxy_health(
 }
 
 pub fn tcp_probe(host: &str, port: u16, timeout: Duration) -> std::io::Result<()> {
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
-    let addr = addrs
-        .into_iter()
-        .next()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "无法解析地址"))?;
-    TcpStream::connect_timeout(&addr, timeout).map(|_| ())
+    let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "无法解析地址",
+        ));
+    }
+    // 优先尝试 IPv4 地址（避免 Windows 下 "localhost" 先解析为 [::1] 导致仅绑定 127.0.0.1 的本地服务误报不可达）
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "TCP 连接失败")
+    }))
 }
 
 #[cfg(test)]

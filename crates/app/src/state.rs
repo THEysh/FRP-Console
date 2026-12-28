@@ -178,7 +178,15 @@ impl AppData {
 
     /// 供后台轮询调用：检测意外退出的 frpc 进程，上报错误并在开启自动重连时拉起（最多连续重试 3 次）
     pub fn check_tunnels_and_reconnect(&mut self) -> bool {
-        let exited = self.frpc.poll_exited(&self.settings.connections);
+        let mut exited = self.frpc.poll_exited(&self.settings.connections);
+        // 兜底：若此前 UI 操作触发 rebuild_proxy_items() -> is_running() 已提前回收了退出子进程，
+        // 仍需对 desired_running 中已停机的隧道补齐断线重连，防止漏检
+        let desired_ids: Vec<String> = self.desired_running.iter().cloned().collect();
+        for cid in desired_ids {
+            if !exited.iter().any(|(id, _)| id == &cid) && !self.frpc.is_running(&cid) {
+                exited.push((cid, "进程已退出".into()));
+            }
+        }
         if exited.is_empty() {
             return false;
         }
@@ -801,5 +809,60 @@ mod tests {
         assert!(data.has_duplicate_proxy_name("c-1", "rdp", Some("web")));
         // 不同服务器节点下允许同名
         assert!(!data.has_duplicate_proxy_name("c-2", "web", None));
+    }
+
+    #[test]
+    fn check_tunnels_and_reconnect_catches_stopped_desired_tunnel_even_after_reap() {
+        let mut data = AppData {
+            settings: AppSettings {
+                auto_reconnect: false,
+                connections: vec![ServerConnection {
+                    id: "c-1".into(),
+                    name: "测试节点".into(),
+                    host: "127.0.0.1".into(),
+                    ssh_port: 22,
+                    ssh_user: "root".into(),
+                    frp_port: 7000,
+                    auth_token: String::new(),
+                    admin_port: 7400,
+                    admin_user: "admin".into(),
+                    admin_password: "pw".into(),
+                    vhost_http_port: 8080,
+                    gateway_mode: GatewayMode::None,
+                    caddy_synced_domains: vec![],
+                    enabled: true,
+                    tunnel_running: false,
+                }],
+                ..AppSettings::default()
+            },
+            proxies_by_conn: HashMap::new(),
+            proxies: vec![],
+            active_conn_filter: None,
+            frpc: FrpcManager::new(),
+            listeners: vec![],
+            logs: vec![],
+            frpc_logs: vec![],
+            selected_log_conn: None,
+            status_banner: None,
+            banner_set_at: None,
+            update_info: None,
+            update_checked_msg: String::new(),
+            server_reports: HashMap::new(),
+            server_errors: HashMap::new(),
+            desired_running: HashSet::from(["c-1".to_string()]),
+            reconnect_failures: HashMap::new(),
+            latency_history: vec![],
+            online_history: vec![],
+            last_io_bytes: HashMap::new(),
+            last_io_time: None,
+            total_bps: 0,
+            total_session_bytes: 0,
+            traffic_history_kbps: vec![],
+            active_conns_by_port: HashMap::new(),
+        };
+        // 即使 frpc.children 已被 is_running() 提前清空，desired_running 中的 c-1 仍必须被检测到并处理
+        assert!(data.check_tunnels_and_reconnect());
+        assert!(!data.desired_running.contains("c-1"));
+        assert!(data.logs.iter().any(|l| l.contains("隧道异常退出")));
     }
 }
