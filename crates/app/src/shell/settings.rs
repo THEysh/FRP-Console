@@ -1,90 +1,83 @@
 use super::*;
 
 impl FrpConsoleApp {
-    pub(super) fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn settings_bento_card(
+        &self,
+        accent: Hsla,
+        title: &'static str,
+        subtitle: &'static str,
+        body: AnyElement,
+    ) -> Div {
         let p = self.palette();
-        let data_path = data_dir();
-        let data_path_str = data_path.display().to_string();
-        let frpc_bin_label = if cfg!(windows) { "frpc.exe" } else { "frpc" };
-        let frpc_path_str = if self.data.settings.frpc_path.is_empty() {
-            format!("未检测到 {}", frpc_bin_label)
-        } else {
-            self.data.settings.frpc_path.clone()
-        };
-        let frpc_dir = PathBuf::from(&self.data.settings.frpc_path)
-            .parent()
-            .map(|d| d.to_path_buf());
-        let update_snap = self.data.update_info.clone();
-        let cur_secs = self.data.settings.poll_interval_secs;
+        div()
+            .flex_1()
+            .min_w_0()
+            .rounded_lg()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(7.0)).rounded_full().bg(accent))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(title),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(p.text_muted).child(subtitle)),
+            )
+            .child(body)
+    }
 
-        let bento_card = |accent: Hsla, title: &'static str, subtitle: &'static str, body: AnyElement| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .rounded_lg()
-                .bg(p.surface)
-                .border_1()
-                .border_color(p.border)
-                .p_4()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .pb_2()
-                        .border_b_1()
-                        .border_color(p.border_subtle)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().size(px(7.0)).rounded_full().bg(accent))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child(title),
-                                ),
-                        )
-                        .child(div().text_xs().text_color(p.text_muted).child(subtitle)),
-                )
-                .child(body)
-        };
+    fn settings_row_item(&self, title: &'static str, desc: String, right: AnyElement) -> Div {
+        let p = self.palette();
+        div()
+            .py_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(title),
+                    )
+                    .child(div().text_xs().text_color(p.text_muted).child(desc)),
+            )
+            .child(div().flex_shrink_0().child(right))
+    }
 
-        let row_item = |title: &'static str, desc: String, right: AnyElement| {
-            div()
-                .py_2()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
-                                .child(title),
-                        )
-                        .child(div().text_xs().text_color(p.text_muted).child(desc)),
-                )
-                .child(div().flex_shrink_0().child(right))
-        };
-
-        // 1. 外观与系统卡片
-        let card_general = bento_card(
+    fn render_settings_card_general(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        self.settings_bento_card(
             p.cyan,
             "外观与系统",
             "主题 · 自启 · 托盘",
@@ -92,7 +85,7 @@ impl FrpConsoleApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(row_item(
+                .child(self.settings_row_item(
                     "界面主题",
                     "Argus 深炭黑护眼配色 / 极简浅色".into(),
                     div()
@@ -120,7 +113,7 @@ impl FrpConsoleApp {
                         })
                         .into_any_element(),
                 ))
-                .child(row_item(
+                .child(self.settings_row_item(
                     "开机自启",
                     if cfg!(windows) {
                         "写入 HKCU\\...\\Run，无需管理员权限".into()
@@ -154,7 +147,7 @@ impl FrpConsoleApp {
                         }))
                         .into_any_element(),
                 ))
-                .child(row_item(
+                .child(self.settings_row_item(
                     "关闭窗口最小化到托盘",
                     if cfg!(windows) {
                         "点 X 后隐藏至系统托盘继续后台穿透，自动降低后台探测开销".into()
@@ -176,10 +169,13 @@ impl FrpConsoleApp {
                         .into_any_element(),
                 ))
                 .into_any_element(),
-        );
+        )
+    }
 
-        // 2. 隧道与健康探测卡片
-        let card_tunnel = bento_card(
+    fn render_settings_card_tunnel(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let cur_secs = self.data.settings.poll_interval_secs;
+        self.settings_bento_card(
             p.violet,
             "隧道与健康探测",
             "热重载 · 自动重连 · 频率",
@@ -187,7 +183,7 @@ impl FrpConsoleApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(row_item(
+                .child(self.settings_row_item(
                     "保存代理自动热重载",
                     "通过 frpc Admin API 无缝生效，未启动节点自动拉起".into(),
                     self.toggle_switch("sw-autoreload", self.data.settings.auto_reload)
@@ -198,7 +194,7 @@ impl FrpConsoleApp {
                         }))
                         .into_any_element(),
                 ))
-                .child(row_item(
+                .child(self.settings_row_item(
                     "启动自动拉起 & 断线重连",
                     "应用启动自动连上已启用节点，异常退出自动重连".into(),
                     self.toggle_switch("sw-autoreconn", self.data.settings.auto_reconnect)
@@ -210,7 +206,7 @@ impl FrpConsoleApp {
                         }))
                         .into_any_element(),
                 ))
-                .child(row_item(
+                .child(self.settings_row_item(
                     "三层探测间隔",
                     "后台全异步探测本地端口、隧道与公网 DNS/TLS".into(),
                     div()
@@ -234,10 +230,23 @@ impl FrpConsoleApp {
                         .into_any_element(),
                 ))
                 .into_any_element(),
-        );
+        )
+    }
 
-        // 3. 运行环境与路径卡片
-        let card_paths = bento_card(
+    fn render_settings_card_paths(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let data_path = data_dir();
+        let data_path_str = data_path.display().to_string();
+        let frpc_bin_label = if cfg!(windows) { "frpc.exe" } else { "frpc" };
+        let frpc_path_str = if self.data.settings.frpc_path.is_empty() {
+            format!("未检测到 {}", frpc_bin_label)
+        } else {
+            self.data.settings.frpc_path.clone()
+        };
+        let frpc_dir = PathBuf::from(&self.data.settings.frpc_path)
+            .parent()
+            .map(|d| d.to_path_buf());
+        self.settings_bento_card(
             p.emerald,
             "运行环境与数据路径",
             "独立配置 · DPAPI 加密",
@@ -349,10 +358,13 @@ impl FrpConsoleApp {
                         ),
                 )
                 .into_any_element(),
-        );
+        )
+    }
 
-        // 4. 关于与版本更新卡片
-        let card_about = bento_card(
+    fn render_settings_card_about(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let update_snap = self.data.update_info.clone();
+        self.settings_bento_card(
             p.amber,
             "关于与版本更新",
             "雨云镜像 + GitHub Releases",
@@ -639,9 +651,10 @@ impl FrpConsoleApp {
                         })
                 })
                 .into_any_element(),
-        );
+        )
+    }
 
-        // 2×2 Bento 卡片网格：一屏完整呈现，告别大面积留白与过度分页
+    pub(super) fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("settings-bento-scroll")
             .flex_1()
@@ -657,19 +670,16 @@ impl FrpConsoleApp {
                     .w_full()
                     .flex()
                     .gap_3()
-                    .child(card_general)
-                    .child(card_tunnel),
+                    .child(self.render_settings_card_general(cx))
+                    .child(self.render_settings_card_tunnel(cx)),
             )
             .child(
                 div()
                     .w_full()
                     .flex()
                     .gap_3()
-                    .child(card_paths)
-                    .child(card_about),
+                    .child(self.render_settings_card_paths(cx))
+                    .child(self.render_settings_card_about(cx)),
             )
     }
-
-    // ---------------- 弹窗（精简添加服务器 + 代理编辑器） ----------------
-
 }

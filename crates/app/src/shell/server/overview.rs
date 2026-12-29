@@ -1,100 +1,47 @@
 use super::super::*;
 
 impl FrpConsoleApp {
+    fn server_metric_kv(&self, label: &'static str, val: String, color: Hsla) -> Div {
+        let p = self.palette();
+        div()
+            .flex_1()
+            .p_3()
+            .rounded_md()
+            .bg(p.surface_alt)
+            .border_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().text_color(p.text_muted).child(label))
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .child(val),
+            )
+    }
+
     pub(super) fn render_server_overview_tab(
         &self,
         c: &ServerConnection,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
-        let cid_inspect = c.id.clone();
-        let cid_reload = c.id.clone();
-        let cid_boot = c.id.clone();
-        let cid_restart = c.id.clone();
-        let cid_inst_caddy = c.id.clone();
-        let cid_sync = c.id.clone();
-        let cid_del = c.id.clone();
-        let cid_log_frps = c.id.clone();
-        let cid_log_caddy = c.id.clone();
-        let cid_add_proxy_card = c.id.clone();
-        let cid_goto_proxies_kpi = c.id.clone();
-        let cid_goto_proxies_card = c.id.clone();
-        let host = c.host.clone();
-        let ssh_port = c.ssh_port;
-        let ssh_user = c.ssh_user.clone();
-
         let report = self.data.server_reports.get(&c.id).cloned();
         let last_err = self.data.server_errors.get(&c.id).cloned();
-        let node_proxies: Vec<(usize, ProxyItem)> = self
-            .data
-            .proxies
-            .iter()
-            .enumerate()
-            .filter(|(_, x)| x.connection_id == c.id)
-            .map(|(i, x)| (i, x.clone()))
-            .collect();
-        let proxy_cnt = node_proxies.len();
-        let pending_cnt = self
-            .data
-            .proxies
-            .iter()
-            .filter(|x| {
-                x.connection_id == c.id && matches!(x.caddy_sync, CaddySyncState::Pending { .. })
-            })
-            .count();
+        let active_op_snap = self
+            .remote_op
+            .as_ref()
+            .filter(|op| op.conn_id == c.id)
+            .map(|op| (op.title.clone(), op.snapshot()));
+        let has_active_op = active_op_snap.is_some();
 
-        let metric_kv = |label: &'static str, val: String, color: Hsla| {
-            div()
-                .flex_1()
-                .p_3()
-                .rounded_md()
-                .bg(p.surface_alt)
-                .border_1()
-                .border_color(p.border_subtle)
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_xs().text_color(p.text_muted).child(label))
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color)
-                        .child(val),
-                )
-        };
-
-                let active_op_snap = self
-                    .remote_op
-                    .as_ref()
-                    .filter(|op| op.conn_id == c.id)
-                    .map(|op| (op.title.clone(), op.snapshot()));
-                let has_active_op = active_op_snap.is_some();
-                let frps_installed = report.as_ref().is_some_and(|r| r.frps_installed);
-                let is_managed_caddy = c.gateway_mode == GatewayMode::ManagedCaddy;
-                let confirming_frps = self.pending_uninstall == Some((c.id.clone(), "frps"));
-                let confirming_caddy = self.pending_uninstall == Some((c.id.clone(), "caddy"));
-                let cid_uninst_frps = c.id.clone();
-                let cid_uninst_caddy = c.id.clone();
-
-                let need_inspect = !has_active_op && report.is_none();
-                let need_deploy_frps =
-                    !has_active_op && report.as_ref().is_some_and(|r| !r.frps_installed);
-                let need_start_frps = !has_active_op
-                    && report
-                        .as_ref()
-                        .is_some_and(|r| r.frps_installed && !r.frps_running);
-                let need_caddy = !has_active_op
-                    && report
-                        .as_ref()
-                        .is_some_and(|r| r.frps_running && r.gateway_mode == GatewayMode::None);
-                let need_sync =
-                    !has_active_op && c.gateway_mode == GatewayMode::ManagedCaddy && pending_cnt > 0;
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
                     // 远端部署 / 安装 / 卸载实时分步进度卡片
                     .when_some(active_op_snap, |el, (title, (cur, total, stage, line))| {
                         let ratio = if cur == 0 {
@@ -200,6 +147,46 @@ impl FrpConsoleApp {
                                 .child(format!("最近一次 SSH 体检失败：{}", err)),
                         )
                     })
+            .child(self.render_server_guidance_cards(c, report.as_ref(), has_active_op, cx))
+            .child(self.render_server_kpi_and_proxies(c, report.as_ref(), cx))
+            .child(self.render_server_ops_toolbar(c, report.as_ref(), has_active_op, cx))
+            .into_any_element()
+    }
+
+    fn render_server_guidance_cards(
+        &self,
+        c: &ServerConnection,
+        report: Option<&frp_core::ssh::RemoteGatewayReport>,
+        has_active_op: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette();
+        let cid_inspect = c.id.clone();
+        let cid_boot = c.id.clone();
+        let cid_restart = c.id.clone();
+        let cid_inst_caddy = c.id.clone();
+        let cid_sync = c.id.clone();
+        let pending_cnt = self
+            .data
+            .proxies
+            .iter()
+            .filter(|x| {
+                x.connection_id == c.id && matches!(x.caddy_sync, CaddySyncState::Pending { .. })
+            })
+            .count();
+        let need_inspect = !has_active_op && report.is_none();
+        let need_deploy_frps = !has_active_op && report.is_some_and(|r| !r.frps_installed);
+        let need_start_frps =
+            !has_active_op && report.is_some_and(|r| r.frps_installed && !r.frps_running);
+        let need_caddy = !has_active_op
+            && report.is_some_and(|r| r.frps_running && r.gateway_mode == GatewayMode::None);
+        let need_sync =
+            !has_active_op && c.gateway_mode == GatewayMode::ManagedCaddy && pending_cnt > 0;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
                     // 智能下一步引导卡片（连接后根据真实状态动态呈现）
                     .when(need_inspect, |el| {
                         let cid = cid_inspect.clone();
@@ -365,12 +352,38 @@ impl FrpConsoleApp {
                                 )),
                         )
                     })
+    }
+
+    fn render_server_kpi_and_proxies(
+        &self,
+        c: &ServerConnection,
+        report: Option<&frp_core::ssh::RemoteGatewayReport>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette();
+        let cid_goto_proxies_kpi = c.id.clone();
+        let cid_goto_proxies_card = c.id.clone();
+        let cid_add_proxy_card = c.id.clone();
+        let node_proxies: Vec<(usize, ProxyItem)> = self
+            .data
+            .proxies
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.connection_id == c.id)
+            .map(|(i, x)| (i, x.clone()))
+            .collect();
+        let proxy_cnt = node_proxies.len();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
                     // Argus 图 2 下半部风格：清晰的 3 列指标网格
                     .child(
                         div()
                             .flex()
                             .gap_2p5()
-                            .child(metric_kv(
+                            .child(self.server_metric_kv(
                                 "SSH 延迟",
                                 report
                                     .as_ref()
@@ -378,7 +391,7 @@ impl FrpConsoleApp {
                                     .unwrap_or_else(|| "待体检".into()),
                                 if report.is_some() { p.emerald } else { p.text_muted },
                             ))
-                            .child(metric_kv(
+                            .child(self.server_metric_kv(
                                 "frps 服务端",
                                 report
                                     .as_ref()
@@ -398,7 +411,7 @@ impl FrpConsoleApp {
                                     p.text
                                 },
                             ))
-                            .child(metric_kv(
+                            .child(self.server_metric_kv(
                                 "80/443 网关模式",
                                 c.gateway_mode.label().into(),
                                 match c.gateway_mode {
@@ -412,7 +425,7 @@ impl FrpConsoleApp {
                         div()
                             .flex()
                             .gap_2p5()
-                            .child(metric_kv(
+                            .child(self.server_metric_kv(
                                 "FRP 端口 / vhostHTTP",
                                 format!(":{} / :{}", c.frp_port, c.vhost_http_port),
                                 p.text,
@@ -452,7 +465,7 @@ impl FrpConsoleApp {
                                             .child(format!("{} 条", proxy_cnt)),
                                     ),
                             )
-                            .child(metric_kv(
+                            .child(self.server_metric_kv(
                                 "已同步 Caddy 域名",
                                 format!("{} 个", c.caddy_synced_domains.len()),
                                 p.violet,
@@ -609,6 +622,32 @@ impl FrpConsoleApp {
                                 })),
                         )
                     })
+    }
+
+    fn render_server_ops_toolbar(
+        &self,
+        c: &ServerConnection,
+        report: Option<&frp_core::ssh::RemoteGatewayReport>,
+        has_active_op: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette();
+        let cid_reload = c.id.clone();
+        let cid_restart = c.id.clone();
+        let cid_log_frps = c.id.clone();
+        let cid_log_caddy = c.id.clone();
+        let cid_del = c.id.clone();
+        let cid_uninst_frps = c.id.clone();
+        let cid_uninst_caddy = c.id.clone();
+        let host = c.host.clone();
+        let ssh_port = c.ssh_port;
+        let ssh_user = c.ssh_user.clone();
+        let frps_installed = report.is_some_and(|r| r.frps_installed);
+        let is_managed_caddy = c.gateway_mode == GatewayMode::ManagedCaddy;
+        let confirming_frps = self.pending_uninstall == Some((c.id.clone(), "frps"));
+        let confirming_caddy = self.pending_uninstall == Some((c.id.clone(), "caddy"));
+
+        div()
                     // 底部清爽运维操作条
                     .child(
                         div()
@@ -727,6 +766,5 @@ impl FrpConsoleApp {
                                 },
                             ))),
                     )
-                    .into_any_element()
     }
 }

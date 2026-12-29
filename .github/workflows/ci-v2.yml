@@ -33,8 +33,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Run clippy & unit tests
+      - name: Run standards check, clippy & unit tests
         run: |
+          python scripts/check_standards.py
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
@@ -105,8 +106,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Run clippy & unit tests
+      - name: Run standards check, clippy & unit tests
         run: |
+          python3 scripts/check_standards.py
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
@@ -189,8 +191,9 @@ jobs:
         with:
           key: macos-intel-universal
 
-      - name: Run clippy & unit tests
+      - name: Run standards check, clippy & unit tests
         run: |
+          python3 scripts/check_standards.py
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 

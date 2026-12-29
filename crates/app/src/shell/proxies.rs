@@ -1,6 +1,38 @@
 use super::*;
 
 impl FrpConsoleApp {
+    fn spark_bars(&self, values: &[u32], color: Hsla) -> Div {
+        let p = self.palette();
+        let max_v = values.iter().copied().max().unwrap_or(1).max(1) as f32;
+        let padded_len = 16usize;
+        let start = values.len().saturating_sub(padded_len);
+        let slice = &values[start..];
+        let missing = padded_len.saturating_sub(slice.len());
+        div()
+            .h(px(20.0))
+            .w_full()
+            .flex()
+            .items_end()
+            .gap(px(2.0))
+            .children((0..missing).map(|_| div().flex_1().h(px(2.0)).rounded_xs().bg(p.elevated)))
+            .children(slice.iter().map(|&v| {
+                let pct = if v == 0 {
+                    0.12
+                } else {
+                    (v as f32 / max_v).clamp(0.18, 1.0)
+                };
+                div()
+                    .flex_1()
+                    .h(px(20.0 * pct))
+                    .rounded_xs()
+                    .bg(if v == 0 {
+                        p.elevated
+                    } else {
+                        color.opacity(0.75)
+                    })
+            }))
+    }
+
     pub(super) fn render_metric_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let total = self.data.proxies.len();
@@ -32,39 +64,6 @@ impl FrpConsoleApp {
             0
         } else {
             latencies.iter().sum::<u32>() / latencies.len() as u32
-        };
-
-        let spark_bars = |values: &[u32], color: Hsla| {
-            let max_v = values.iter().copied().max().unwrap_or(1).max(1) as f32;
-            let padded_len = 16usize;
-            let start = values.len().saturating_sub(padded_len);
-            let slice = &values[start..];
-            let missing = padded_len.saturating_sub(slice.len());
-            div()
-                .h(px(20.0))
-                .w_full()
-                .flex()
-                .items_end()
-                .gap(px(2.0))
-                .children((0..missing).map(|_| {
-                    div()
-                        .flex_1()
-                        .h(px(2.0))
-                        .rounded_xs()
-                        .bg(p.elevated)
-                }))
-                .children(slice.iter().map(|&v| {
-                    let pct = if v == 0 {
-                        0.12
-                    } else {
-                        (v as f32 / max_v).clamp(0.18, 1.0)
-                    };
-                    div()
-                        .flex_1()
-                        .h(px(20.0 * pct))
-                        .rounded_xs()
-                        .bg(if v == 0 { p.elevated } else { color.opacity(0.75) })
-                }))
         };
 
         let online_vals: Vec<u32> = self.data.online_history.iter().map(|&x| x as u32).collect();
@@ -133,7 +132,7 @@ impl FrpConsoleApp {
                                     .count()
                             )),
                     )
-                    .child(spark_bars(&online_vals, p.cyan)),
+                    .child(self.spark_bars(&online_vals, p.cyan)),
             )
             .child({
                 let has_stopped = total_nodes > 0 && online_nodes < total_nodes;
@@ -238,84 +237,7 @@ impl FrpConsoleApp {
                             ),
                     )
             })
-            .child({
-                let (rate_num, rate_unit) = format_rate(self.data.total_bps);
-                let total_conns: u32 = self
-                    .data
-                    .proxies
-                    .iter()
-                    .map(|item| {
-                        self.data
-                            .active_conns_by_port
-                            .get(&item.local_port)
-                            .copied()
-                            .unwrap_or(0)
-                    })
-                    .sum();
-                let accent = if pending > 0 { p.amber } else { p.violet };
-                div()
-                    .flex_1()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(if pending > 0 {
-                        p.amber.opacity(0.45)
-                    } else {
-                        p.border
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(div().size(px(6.0)).rounded_full().bg(accent))
-                                    .child(div().text_xs().text_color(p.text_secondary).child("实时流量")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if pending > 0 { p.amber } else { p.text_muted })
-                                    .child(if pending > 0 {
-                                        format!("{} 条待同步 Caddy", pending)
-                                    } else {
-                                        format!("{} 活跃连接", total_conns)
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text)
-                                    .child(rate_num),
-                            )
-                            .child(div().text_xs().text_color(p.text_muted).child(rate_unit)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "本次会话累计 {}",
-                                format_bytes(self.data.total_session_bytes)
-                            )),
-                    )
-                    .child(spark_bars(&self.data.traffic_history_kbps, accent))
-            })
+            .child(self.render_traffic_kpi_card(pending))
             .child(
                 div()
                     .flex_1()
@@ -371,7 +293,7 @@ impl FrpConsoleApp {
                             .text_color(p.text_muted)
                             .child(format!("每 {} 秒静默探测 · 实时趋势", self.data.settings.poll_interval_secs)),
                     )
-                    .child(spark_bars(&self.data.latency_history, p.emerald)),
+                    .child(self.spark_bars(&self.data.latency_history, p.emerald)),
             )
     }
 
@@ -608,7 +530,93 @@ impl FrpConsoleApp {
                                 .child("还没有代理映射 · 先到「服务器」添加节点，或点「+ 新增代理」"),
                         )
                     })
-                    .children(filtered.into_iter().map(|(orig_idx, item)| {
+                    .children(filtered.into_iter().map(|(orig_idx, item)| self.render_proxy_row(orig_idx, item, cx)))
+            )
+    }
+
+
+    fn render_traffic_kpi_card(&self, pending: usize) -> impl IntoElement {
+        let p = self.palette();
+                let (rate_num, rate_unit) = format_rate(self.data.total_bps);
+                let total_conns: u32 = self
+                    .data
+                    .proxies
+                    .iter()
+                    .map(|item| {
+                        self.data
+                            .active_conns_by_port
+                            .get(&item.local_port)
+                            .copied()
+                            .unwrap_or(0)
+                    })
+                    .sum();
+                let accent = if pending > 0 { p.amber } else { p.violet };
+                div()
+                    .flex_1()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(if pending > 0 {
+                        p.amber.opacity(0.45)
+                    } else {
+                        p.border
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(div().size(px(6.0)).rounded_full().bg(accent))
+                                    .child(div().text_xs().text_color(p.text_secondary).child("实时流量")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if pending > 0 { p.amber } else { p.text_muted })
+                                    .child(if pending > 0 {
+                                        format!("{} 条待同步 Caddy", pending)
+                                    } else {
+                                        format!("{} 活跃连接", total_conns)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child(rate_num),
+                            )
+                            .child(div().text_xs().text_color(p.text_muted).child(rate_unit)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!(
+                                "本次会话累计 {}",
+                                format_bytes(self.data.total_session_bytes)
+                            )),
+                    )
+                    .child(self.spark_bars(&self.data.traffic_history_kbps, accent))
+    }
+
+    fn render_proxy_row(&self, orig_idx: usize, item: &ProxyItem, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
                         let selected = self.selected_proxy_idx == Some(orig_idx);
                         let is_pending = matches!(item.caddy_sync, CaddySyncState::Pending { .. });
                         // 表格状态列永远只显示精炼短标签，长报错详情完整展示在右侧抽屉，绝不溢出！
@@ -834,8 +842,6 @@ impl FrpConsoleApp {
                                         }),
                                     ))
                             })
-                    })),
-            )
+                            .into_any_element()
     }
-
 }
