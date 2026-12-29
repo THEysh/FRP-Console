@@ -61,6 +61,14 @@ impl FrpConsoleApp {
             return;
         };
         let routes = collect_caddy_routes(&conn, &self.data.proxies);
+        if routes.is_empty() {
+            self.data.set_banner(
+                false,
+                format!("「{}」当前没有可同步的 HTTP/HTTPS 域名，已拒绝清空远端 Caddy 配置", conn.name),
+            );
+            cx.notify();
+            return;
+        }
         self.busy_task = Some(format!("正在同步「{}」Caddy 域名…", conn.name));
         cx.notify();
 
@@ -73,15 +81,25 @@ impl FrpConsoleApp {
             let _ = this.update(cx, |this, cx| {
                 this.busy_task = None;
                 match res {
-                    Ok(domains) => {
-                        this.data.mark_caddy_synced(&conn.id, domains.clone());
+                    Ok(outcome) => {
+                        this.data.mark_caddy_synced(&conn.id, outcome.domains.clone());
+                        let removed_hint = if outcome.removed.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "；已移除 {} 个旧域名（{}）",
+                                outcome.removed.len(),
+                                outcome.removed.join("、")
+                            )
+                        };
                         this.data.set_banner(
                             true,
                             format!(
-                                "已同步 {} 个域名到「{}」Caddy（{}），约 5~10 秒自动出证",
-                                domains.len(),
+                                "已同步 {} 个域名到「{}」Caddy（{}）{}，约 5~10 秒自动出证",
+                                outcome.domains.len(),
                                 conn.name,
-                                domains.join("、")
+                                outcome.domains.join("、"),
+                                removed_hint
                             ),
                         );
                     }

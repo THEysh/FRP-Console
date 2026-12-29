@@ -6,7 +6,8 @@ pub use frps::{
     parse_frps_toml_summary, render_frps_toml, uninstall_frps_over_ssh_with_progress,
 };
 pub use gateway::{
-    collect_caddy_routes, inspect_remote_gateway, install_caddy_over_ssh_with_progress,
+    CaddySyncOutcome, collect_caddy_routes, compute_removed_domains,
+    find_unmanaged_remote_domains, inspect_remote_gateway, install_caddy_over_ssh_with_progress,
     render_caddyfile, render_external_gateway_snippet, sync_caddy_over_ssh,
     uninstall_caddy_over_ssh_with_progress,
 };
@@ -404,5 +405,34 @@ mod tests {
         // @@ 内部标记不得覆盖用户可见终端回显
         assert_eq!(line, "downloading tarball...");
         assert_eq!(parse_step_marker("@@STEP:0/0:bad"), None);
+    }
+
+    #[test]
+    fn caddy_sync_diff_and_unmanaged_domain_guard_work() {
+        let prev = vec![
+            "api.theysh.cn".to_string(),
+            "finder.theysh.cn".to_string(),
+            "jellyfin.theysh.cn".to_string(),
+        ];
+        let next = vec![
+            "finder.theysh.cn".to_string(),
+            "jellyfin.theysh.cn".to_string(),
+        ];
+        // 计算本次将被移除的域名
+        assert_eq!(compute_removed_domains(&prev, &next), vec!["api.theysh.cn"]);
+
+        // 若 api.theysh.cn 不在本机 caddy_synced_domains 里（例如手工添加或别机托管），必须识别为未托管域名并拦截
+        let local_known = vec!["finder.theysh.cn".to_string()];
+        assert_eq!(
+            find_unmanaged_remote_domains(&prev, &local_known, &next),
+            vec!["api.theysh.cn"]
+        );
+
+        // 若 api.theysh.cn 确实是本机曾同步过的代理域名，则允许删除（由 UI 明确提示移除）
+        let local_known_all = vec![
+            "api.theysh.cn".to_string(),
+            "finder.theysh.cn".to_string(),
+        ];
+        assert!(find_unmanaged_remote_domains(&prev, &local_known_all, &next).is_empty());
     }
 }
