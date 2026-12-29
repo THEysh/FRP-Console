@@ -96,7 +96,36 @@ impl FrpConsoleApp {
         .detach();
     }
 
+    fn spawn_remote_op_poller(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.remote_op.is_some() {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn install_caddy_for_conn(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        if self.remote_op.is_some() {
+            self.data.set_banner(false, "已有远端部署/卸载任务正在执行，请稍候");
+            cx.notify();
+            return;
+        }
         let Some(conn) = self
             .data
             .settings
@@ -116,16 +145,28 @@ impl FrpConsoleApp {
             return;
         };
         let routes = collect_caddy_routes(&conn, &self.data.proxies);
+        let prog = std::sync::Arc::new(RemoteOpProgress::new(
+            conn.id.clone(),
+            format!("安装并配置 Caddy · {}", conn.name),
+            4,
+        ));
+        self.remote_op = Some(prog.clone());
+        self.pending_uninstall = None;
         self.busy_task = Some(format!("正在为「{}」安装并配置 Caddy…", conn.name));
+        self.spawn_remote_op_poller(cx);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let conn_bg = conn.clone();
+            let prog_bg = prog.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { install_caddy_over_ssh(&conn_bg, &password, &routes) })
+                .spawn(async move {
+                    install_caddy_over_ssh_with_progress(&conn_bg, &password, &routes, Some(prog_bg))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.remote_op = None;
                 this.busy_task = None;
                 match res {
                     Ok(domains) => {
@@ -138,6 +179,7 @@ impl FrpConsoleApp {
                                 domains.len()
                             ),
                         );
+                        this.inspect_gateway_for_conn(&conn.id, cx);
                     }
                     Err(e) => {
                         this.data.set_banner(false, format!("安装 Caddy 失败: {}", e));
@@ -149,7 +191,12 @@ impl FrpConsoleApp {
         .detach();
     }
 
-    pub(super) fn bootstrap_frps_for_conn(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn uninstall_caddy_for_conn(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        if self.remote_op.is_some() {
+            self.data.set_banner(false, "已有远端部署/卸载任务正在执行，请稍候");
+            cx.notify();
+            return;
+        }
         let Some(conn) = self
             .data
             .settings
@@ -168,16 +215,94 @@ impl FrpConsoleApp {
             cx.notify();
             return;
         };
-        self.busy_task = Some(format!("正在为「{}」一键部署 frps…", conn.name));
+        let prog = std::sync::Arc::new(RemoteOpProgress::new(
+            conn.id.clone(),
+            format!("彻底卸载 Caddy · {}", conn.name),
+            3,
+        ));
+        self.remote_op = Some(prog.clone());
+        self.pending_uninstall = None;
+        self.busy_task = Some(format!("正在从「{}」卸载 Caddy…", conn.name));
+        self.spawn_remote_op_poller(cx);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let conn_bg = conn.clone();
+            let prog_bg = prog.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { bootstrap_frps_over_ssh(&conn_bg, &password) })
+                .spawn(async move {
+                    uninstall_caddy_over_ssh_with_progress(&conn_bg, &password, Some(prog_bg))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.remote_op = None;
+                this.busy_task = None;
+                match res {
+                    Ok(()) => {
+                        this.data.clear_managed_caddy(&conn.id);
+                        this.data.set_banner(
+                            true,
+                            format!("「{}」已彻底卸载 Caddy 并清理托管配置，正在刷新体检…", conn.name),
+                        );
+                        this.inspect_gateway_for_conn(&conn.id, cx);
+                    }
+                    Err(e) => {
+                        this.data.set_banner(false, format!("卸载 Caddy 失败: {}", e));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn bootstrap_frps_for_conn(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        if self.remote_op.is_some() {
+            self.data.set_banner(false, "已有远端部署/卸载任务正在执行，请稍候");
+            cx.notify();
+            return;
+        }
+        let Some(conn) = self
+            .data
+            .settings
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(password) = read_ssh_secret(&conn.id) else {
+            self.data.set_banner(
+                false,
+                format!("「{}」尚未保存 SSH 密码，请先编辑服务器填入密码", conn.name),
+            );
+            cx.notify();
+            return;
+        };
+        let prog = std::sync::Arc::new(RemoteOpProgress::new(
+            conn.id.clone(),
+            format!("一键部署 frps · {}", conn.name),
+            5,
+        ));
+        self.remote_op = Some(prog.clone());
+        self.pending_uninstall = None;
+        self.busy_task = Some(format!("正在为「{}」一键部署 frps…", conn.name));
+        self.spawn_remote_op_poller(cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let conn_bg = conn.clone();
+            let prog_bg = prog.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    bootstrap_frps_over_ssh_with_progress(&conn_bg, &password, Some(prog_bg))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.remote_op = None;
                 this.busy_task = None;
                 match res {
                     Ok(status) => {
@@ -189,6 +314,75 @@ impl FrpConsoleApp {
                     }
                     Err(e) => {
                         this.data.set_banner(false, format!("部署 frps 失败: {}", e));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn uninstall_frps_for_conn(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        if self.remote_op.is_some() {
+            self.data.set_banner(false, "已有远端部署/卸载任务正在执行，请稍候");
+            cx.notify();
+            return;
+        }
+        let Some(conn) = self
+            .data
+            .settings
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(password) = read_ssh_secret(&conn.id) else {
+            self.data.set_banner(
+                false,
+                format!("「{}」尚未保存 SSH 密码，请先编辑服务器填入密码", conn.name),
+            );
+            cx.notify();
+            return;
+        };
+        let prog = std::sync::Arc::new(RemoteOpProgress::new(
+            conn.id.clone(),
+            format!("卸载 frps 服务端 · {}", conn.name),
+            3,
+        ));
+        self.remote_op = Some(prog.clone());
+        self.pending_uninstall = None;
+        self.busy_task = Some(format!("正在从「{}」卸载 frps…", conn.name));
+        self.spawn_remote_op_poller(cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let conn_bg = conn.clone();
+            let prog_bg = prog.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    uninstall_frps_over_ssh_with_progress(&conn_bg, &password, Some(prog_bg))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.remote_op = None;
+                this.busy_task = None;
+                match res {
+                    Ok(()) => {
+                        // 远端 frps 已卸载，同步停止本机对应 frpc 隧道并刷新体检
+                        this.data.desired_running.remove(&conn.id);
+                        this.data.frpc.stop(&conn.id);
+                        this.data.rebuild_proxy_items();
+                        this.data.set_banner(
+                            true,
+                            format!("「{}」已卸载远端 frps 并停止本机隧道，正在刷新体检…", conn.name),
+                        );
+                        this.inspect_gateway_for_conn(&conn.id, cx);
+                    }
+                    Err(e) => {
+                        this.data.set_banner(false, format!("卸载 frps 失败: {}", e));
                     }
                 }
                 cx.notify();

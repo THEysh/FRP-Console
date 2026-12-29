@@ -64,20 +64,129 @@ impl FrpConsoleApp {
                 )
         };
 
-                let need_inspect = report.is_none();
-                let need_deploy_frps = report.as_ref().is_some_and(|r| !r.frps_installed);
-                let need_start_frps = report
+                let active_op_snap = self
+                    .remote_op
                     .as_ref()
-                    .is_some_and(|r| r.frps_installed && !r.frps_running);
-                let need_caddy = report
-                    .as_ref()
-                    .is_some_and(|r| r.frps_running && r.gateway_mode == GatewayMode::None);
-                let need_sync = c.gateway_mode == GatewayMode::ManagedCaddy && pending_cnt > 0;
+                    .filter(|op| op.conn_id == c.id)
+                    .map(|op| (op.title.clone(), op.snapshot()));
+                let has_active_op = active_op_snap.is_some();
+                let frps_installed = report.as_ref().is_some_and(|r| r.frps_installed);
+                let is_managed_caddy = c.gateway_mode == GatewayMode::ManagedCaddy;
+                let confirming_frps = self.pending_uninstall == Some((c.id.clone(), "frps"));
+                let confirming_caddy = self.pending_uninstall == Some((c.id.clone(), "caddy"));
+                let cid_uninst_frps = c.id.clone();
+                let cid_uninst_caddy = c.id.clone();
+
+                let need_inspect = !has_active_op && report.is_none();
+                let need_deploy_frps =
+                    !has_active_op && report.as_ref().is_some_and(|r| !r.frps_installed);
+                let need_start_frps = !has_active_op
+                    && report
+                        .as_ref()
+                        .is_some_and(|r| r.frps_installed && !r.frps_running);
+                let need_caddy = !has_active_op
+                    && report
+                        .as_ref()
+                        .is_some_and(|r| r.frps_running && r.gateway_mode == GatewayMode::None);
+                let need_sync =
+                    !has_active_op && c.gateway_mode == GatewayMode::ManagedCaddy && pending_cnt > 0;
 
                 div()
                     .flex()
                     .flex_col()
                     .gap_3()
+                    // 远端部署 / 安装 / 卸载实时分步进度卡片
+                    .when_some(active_op_snap, |el, (title, (cur, total, stage, line))| {
+                        let ratio = if cur == 0 {
+                            0.08_f32
+                        } else {
+                            (cur as f32 / total.max(1) as f32).clamp(0.08, 1.0)
+                        };
+                        let pct = ((cur as f64 / total.max(1) as f64) * 100.0).round() as u32;
+                        el.child(
+                            div()
+                                .p_3p5()
+                                .rounded_lg()
+                                .bg(p.surface_alt)
+                                .border_1()
+                                .border_color(p.cyan.opacity(0.45))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .size(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(p.cyan),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text)
+                                                        .child(format!(
+                                                            "{} · 步骤 {}/{}",
+                                                            title, cur, total
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.cyan)
+                                                .child(format!("{}%", pct)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(p.border_subtle)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(ratio))
+                                                .rounded_full()
+                                                .bg(p.cyan),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .text_color(p.text_secondary)
+                                                .child(stage),
+                                        )
+                                        .when(!line.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .max_w(px(320.0))
+                                                    .overflow_hidden()
+                                                    .text_color(p.text_muted)
+                                                    .child(line),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
                     .when_some(last_err, |el, err| {
                         el.child(
                             div()
@@ -547,10 +656,73 @@ impl FrpConsoleApp {
                                     }
                                 }),
                             ))
+                            .when(frps_installed && !has_active_op, |row| {
+                                let cid_u = cid_uninst_frps.clone();
+                                if confirming_frps {
+                                    row.child(
+                                        self.danger_btn("ws-uninst-frps-ok", "确认卸载 frps？")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.uninstall_frps_for_conn(&cid_u, cx);
+                                            })),
+                                    )
+                                    .child(self.ghost_btn("ws-uninst-frps-no", "取消").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.pending_uninstall = None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                } else {
+                                    row.child(
+                                        self.danger_btn("ws-uninst-frps", "卸载 frps").on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_uninstall =
+                                                    Some((cid_u.clone(), "frps"));
+                                                this.data.set_banner(
+                                                    false,
+                                                    "再次点击「确认卸载 frps？」将移除远端 frps 服务与配置并停止本机隧道",
+                                                );
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                }
+                            })
+                            .when(is_managed_caddy && !has_active_op, |row| {
+                                let cid_u = cid_uninst_caddy.clone();
+                                if confirming_caddy {
+                                    row.child(
+                                        self.danger_btn("ws-uninst-caddy-ok", "确认彻底卸载 Caddy？")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.uninstall_caddy_for_conn(&cid_u, cx);
+                                            })),
+                                    )
+                                    .child(self.ghost_btn("ws-uninst-caddy-no", "取消").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.pending_uninstall = None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                } else {
+                                    row.child(
+                                        self.danger_btn("ws-uninst-caddy", "卸载 Caddy").on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_uninstall =
+                                                    Some((cid_u.clone(), "caddy"));
+                                                this.data.set_banner(
+                                                    false,
+                                                    "再次点击「确认彻底卸载 Caddy？」将卸载远端 Caddy 软件包并删除托管配置",
+                                                );
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                }
+                            })
                             .child(self.danger_btn("ws-del", "删除节点").on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.data.delete_connection(&cid_del);
                                     this.selected_server_idx = None;
+                                    this.pending_uninstall = None;
                                     cx.notify();
                                 },
                             ))),

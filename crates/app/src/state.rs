@@ -751,6 +751,21 @@ impl AppData {
         let _ = save_settings(&self.settings);
         self.rebuild_proxy_items();
     }
+
+    /// 远端彻底卸载托管 Caddy 后，重置本地网关模式为直连端口并清空已同步域名
+    pub fn clear_managed_caddy(&mut self, conn_id: &str) {
+        if let Some(conn) = self
+            .settings
+            .connections
+            .iter_mut()
+            .find(|c| c.id == conn_id)
+        {
+            conn.gateway_mode = GatewayMode::None;
+            conn.set_caddy_synced_domains(vec![]);
+        }
+        let _ = save_settings(&self.settings);
+        self.rebuild_proxy_items();
+    }
 }
 
 #[cfg(test)]

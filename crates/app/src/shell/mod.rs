@@ -22,9 +22,11 @@ use frp_core::{
         open_url_in_browser, read_ssh_secret, save_settings, set_launch_at_login,
     },
     ssh::{
-        bootstrap_frps_over_ssh, collect_caddy_routes, control_frps_over_ssh, fetch_remote_logs,
-        inspect_remote_gateway, install_caddy_over_ssh, open_system_ssh_terminal,
+        RemoteOpProgress, bootstrap_frps_over_ssh_with_progress, collect_caddy_routes,
+        control_frps_over_ssh, fetch_remote_logs, inspect_remote_gateway,
+        install_caddy_over_ssh_with_progress, open_system_ssh_terminal,
         render_external_gateway_snippet, sync_caddy_over_ssh,
+        uninstall_caddy_over_ssh_with_progress, uninstall_frps_over_ssh_with_progress,
     },
     updater::{
         DownloadOutcome, DownloadProgress, check_for_update,
@@ -97,6 +99,8 @@ pub struct FrpConsoleApp {
     launch_at_login: bool,
     update_use_mirror: bool,
     update_download: Option<std::sync::Arc<DownloadProgress>>,
+    remote_op: Option<std::sync::Arc<RemoteOpProgress>>,
+    pending_uninstall: Option<(String, &'static str)>,
     data: AppData,
     search_input: Entity<InputState>,
 
@@ -232,6 +236,8 @@ impl FrpConsoleApp {
             launch_at_login,
             update_use_mirror: true,
             update_download: None,
+            remote_op: None,
+            pending_uninstall: None,
             data,
             search_input,
             modal: ActiveModal::None,
