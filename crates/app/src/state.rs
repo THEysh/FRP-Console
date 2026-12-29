@@ -250,12 +250,28 @@ impl AppData {
         true
     }
 
+    /// 根据最近一次体检结果判断远端是否明确未安装 `frps`
+    pub fn is_remote_frps_missing(&self, conn_id: &str) -> bool {
+        self.server_reports
+            .get(conn_id)
+            .is_some_and(|r| !r.frps_installed)
+    }
+
     pub fn start_all_tunnels(&mut self) {
         let conns = self.settings.connections.clone();
         let mut started = 0usize;
         let mut failed = 0usize;
+        let mut skipped_no_frps = 0usize;
         for conn in conns {
             if self.frpc.is_running(&conn.id) {
+                continue;
+            }
+            if self.is_remote_frps_missing(&conn.id) {
+                skipped_no_frps += 1;
+                self.push_log(format!(
+                    "[跳过启动] 「{}」远端尚未安装 frps，请先一键部署",
+                    conn.name
+                ));
                 continue;
             }
             let list = self
@@ -282,6 +298,16 @@ impl AppData {
             self.set_banner(
                 false,
                 format!("已启动 {} 条隧道，{} 条失败（详情见日志）", started, failed),
+            );
+        } else if skipped_no_frps > 0 && started == 0 {
+            self.set_banner(
+                false,
+                format!("跳过 {} 台未安装 frps 的节点，请先前往「服务器」一键部署 frps", skipped_no_frps),
+            );
+        } else if skipped_no_frps > 0 {
+            self.set_banner(
+                true,
+                format!("已启动 {} 条隧道（已跳过 {} 台未安装 frps 的节点）", started, skipped_no_frps),
             );
         } else if started > 0 {
             self.set_banner(true, format!("已启动全部 {} 条隧道", started));
@@ -612,7 +638,7 @@ impl AppData {
                 self.frpc
                     .reload(&self.settings.frpc_path, &conn)
                     .unwrap_or(false)
-            } else if !self.settings.frpc_path.is_empty() {
+            } else if !self.settings.frpc_path.is_empty() && !self.is_remote_frps_missing(conn_id) {
                 if self.frpc.start(&self.settings.frpc_path, &conn).is_ok() {
                     self.desired_running.insert(conn_id.to_string());
                     self.reconnect_failures.remove(conn_id);
@@ -690,6 +716,13 @@ impl AppData {
             self.frpc.stop(conn_id);
             self.set_banner(true, format!("已停止「{}」隧道", conn.name));
         } else {
+            if self.is_remote_frps_missing(conn_id) {
+                self.set_banner(
+                    false,
+                    format!("「{}」远端尚未安装 frps，请先点击「一键部署 frps」后再启动隧道", conn.name),
+                );
+                return;
+            }
             let list = self.proxies_by_conn.get(conn_id).cloned().unwrap_or_default();
             let _ = save_connection_config(&conn, &list);
             match self.frpc.start(&self.settings.frpc_path, &conn) {
@@ -879,5 +912,78 @@ mod tests {
         assert!(data.check_tunnels_and_reconnect());
         assert!(!data.desired_running.contains("c-1"));
         assert!(data.logs.iter().any(|l| l.contains("隧道异常退出")));
+    }
+
+    #[test]
+    fn toggle_tunnel_blocks_when_remote_frps_not_installed() {
+        let mut data = AppData {
+            settings: AppSettings {
+                connections: vec![ServerConnection {
+                    id: "c-1".into(),
+                    name: "Emily".into(),
+                    host: "154.36.178.159".into(),
+                    ssh_port: 22,
+                    ssh_user: "root".into(),
+                    frp_port: 7000,
+                    auth_token: String::new(),
+                    admin_port: 7400,
+                    admin_user: "admin".into(),
+                    admin_password: "pw".into(),
+                    vhost_http_port: 8080,
+                    gateway_mode: GatewayMode::None,
+                    caddy_synced_domains: vec![],
+                    enabled: true,
+                    tunnel_running: false,
+                }],
+                ..AppSettings::default()
+            },
+            proxies_by_conn: HashMap::new(),
+            proxies: vec![],
+            active_conn_filter: None,
+            frpc: FrpcManager::new(),
+            listeners: vec![],
+            logs: vec![],
+            frpc_logs: vec![],
+            selected_log_conn: None,
+            status_banner: None,
+            banner_set_at: None,
+            update_info: None,
+            update_checked_msg: String::new(),
+            server_reports: HashMap::from([(
+                "c-1".to_string(),
+                RemoteGatewayReport {
+                    ssh_latency_ms: 100,
+                    os_info: "Debian 12".into(),
+                    frps_installed: false,
+                    frps_running: false,
+                    frps_version: String::new(),
+                    remote_bind_port: None,
+                    remote_vhost_http_port: None,
+                    remote_auth_token: None,
+                    remote_frps_toml: String::new(),
+                    port443_owner: String::new(),
+                    gateway_mode: GatewayMode::None,
+                    caddy_domains: vec![],
+                },
+            )]),
+            server_errors: HashMap::new(),
+            desired_running: HashSet::new(),
+            reconnect_failures: HashMap::new(),
+            latency_history: vec![],
+            online_history: vec![],
+            last_io_bytes: HashMap::new(),
+            last_io_time: None,
+            total_bps: 0,
+            total_session_bytes: 0,
+            traffic_history_kbps: vec![],
+            active_conns_by_port: HashMap::new(),
+        };
+        assert!(data.is_remote_frps_missing("c-1"));
+        data.toggle_tunnel("c-1");
+        assert!(!data.desired_running.contains("c-1"));
+        assert!(matches!(
+            &data.status_banner,
+            Some((false, msg)) if msg.contains("尚未安装 frps")
+        ));
     }
 }

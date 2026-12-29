@@ -402,6 +402,14 @@ impl FrpConsoleApp {
         else {
             return;
         };
+        if self.data.is_remote_frps_missing(&conn.id) {
+            self.data.set_banner(
+                false,
+                format!("「{}」远端尚未安装 frps，请先点击「一键部署 frps」", conn.name),
+            );
+            cx.notify();
+            return;
+        }
         let Some(password) = read_ssh_secret(&conn.id) else {
             self.data
                 .set_banner(false, format!("「{}」尚未保存 SSH 密码", conn.name));
@@ -503,6 +511,24 @@ impl FrpConsoleApp {
         else {
             return;
         };
+        if unit == "frps" && self.data.is_remote_frps_missing(&conn.id) {
+            self.remote_logs.clear();
+            self.data.set_banner(
+                false,
+                format!("「{}」远端尚未安装 frps，暂无远端 frps 日志", conn.name),
+            );
+            cx.notify();
+            return;
+        }
+        if unit == "caddy" && conn.gateway_mode != GatewayMode::ManagedCaddy {
+            self.remote_logs.clear();
+            self.data.set_banner(
+                false,
+                format!("「{}」未启用托管 Caddy，暂无 Caddy 日志", conn.name),
+            );
+            cx.notify();
+            return;
+        }
         let Some(password) = read_ssh_secret(&conn.id) else {
             self.data.set_banner(false, "该服务器尚未保存 SSH 密码");
             cx.notify();

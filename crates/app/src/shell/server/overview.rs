@@ -657,33 +657,43 @@ impl FrpConsoleApp {
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .child(self.subtle_btn("ws-reload", "热重载隧道").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.data.reload_tunnel(&cid_reload);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(self.subtle_btn("ws-restart-frps", "重启 frps").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.restart_frps_for_conn(&cid_restart, cx);
-                                }),
-                            ))
-                            .child(self.subtle_btn("ws-log-frps", "frps 日志").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.data.selected_log_conn = Some(cid_log_frps.clone());
-                                    this.tab = NavTab::Logs;
-                                    this.log_source = LogSource::RemoteFrps;
-                                    this.load_remote_logs_async("frps", cx);
-                                }),
-                            ))
-                            .child(self.subtle_btn("ws-log-caddy", "Caddy 日志").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.data.selected_log_conn = Some(cid_log_caddy.clone());
-                                    this.tab = NavTab::Logs;
-                                    this.log_source = LogSource::RemoteCaddy;
-                                    this.load_remote_logs_async("caddy", cx);
-                                }),
-                            ))
+                            .when(c.tunnel_running, |row| {
+                                let cid = cid_reload.clone();
+                                row.child(self.subtle_btn("ws-reload", "热重载隧道").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.data.reload_tunnel(&cid);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .when(frps_installed, |row| {
+                                let cid_r = cid_restart.clone();
+                                let cid_l = cid_log_frps.clone();
+                                row.child(self.subtle_btn("ws-restart-frps", "重启 frps").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.restart_frps_for_conn(&cid_r, cx);
+                                    }),
+                                ))
+                                .child(self.subtle_btn("ws-log-frps", "frps 日志").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.data.selected_log_conn = Some(cid_l.clone());
+                                        this.tab = NavTab::Logs;
+                                        this.log_source = LogSource::RemoteFrps;
+                                        this.load_remote_logs_async("frps", cx);
+                                    }),
+                                ))
+                            })
+                            .when(is_managed_caddy, |row| {
+                                let cid_c = cid_log_caddy.clone();
+                                row.child(self.subtle_btn("ws-log-caddy", "Caddy 日志").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.data.selected_log_conn = Some(cid_c.clone());
+                                        this.tab = NavTab::Logs;
+                                        this.log_source = LogSource::RemoteCaddy;
+                                        this.load_remote_logs_async("caddy", cx);
+                                    }),
+                                ))
+                            })
                             .child(self.subtle_btn("ws-ssh-term", "系统终端 SSH").on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     if let Err(e) =

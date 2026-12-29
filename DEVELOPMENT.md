@@ -71,3 +71,39 @@ crates/core (frp-core)      ──▶  纯业务逻辑与系统能力（配置/�
   3. `cargo test --workspace`（全部单元测试 + `crates/core/tests/e2e.rs` 隔离沙盒 E2E 通过）
 - **回归测试要求**：每修复一个真实 Bug 或新增核心状态流转，必须补充至少 1 条对应的单元测试或 E2E 回归用例。
 - **版本发布**：同步更新根 `Cargo.toml` 与 `build/installer-v2.nsi` 版本号，推送 `v2-gpui`、`main` 与 `vX.Y.Z` 注解标签，由 GitHub Actions 自动构建三端产物。
+
+---
+
+## 6. 跨平台编译、子进程与打包红线
+
+1. **条件编译严格隔离**
+   - Windows 专属 API（DPAPI、Job Object、`Win32_*`）必须用 `#[cfg(windows)]` 隔离，并始终提供 `#[cfg(not(windows))]` 兜底实现，确保 Linux / macOS CI 零警告通过。
+2. **Windows 子进程与网络保护**
+   - 所有后台调用的外部命令（`frpc.exe`、`netstat`、`reg`、`powershell`）必须设置 `CREATE_NO_WINDOW (0x0800_0000)`，防止弹出黑框闪烁。
+   - `frpc` 子进程必须挂载 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）防孤儿进程占端口，并在启动前剥离 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写）环境变量，防止本机代理拦截 FRP 握手。
+3. **NSIS 与资源打包红线**
+   - `build/installer-v2.nsi` 首行必须保留 `Unicode true`。
+   - `build/icon.ico` 中 ≤ 128px 尺寸帧必须使用标准 32-bit BGRA BMP DIB 格式（NSIS 3.x 不兼容纯 PNG 帧图标）。
+   - 应用内静默覆盖更新传给 NSIS 的 `/D=<安装目录>` 必须通过 `CommandExt::raw_arg` 置于最后一个参数且不加引号。
+
+---
+
+## 7. 配置向后兼容与敏感凭据红线
+
+1. **配置平滑升级**：`AppSettings`、`ServerConnection` 等持久化结构体新增字段**必须**标注 `#[serde(default)]`（或默认值函数），确保老版本 `settings.json` 升级后零报错反序列化。
+2. **敏感信息脱敏**：SSH 密码、Auth Token、私钥严禁写入 `settings.json`、应用日志、Toast 或 `crash.log`；SSH 密码一律经 DPAPI 加密写入 `secrets.json`。
+3. **节点删除彻底清理**：删除服务器节点时，必须同步停止并移除关联 `frpc`、`desired_running`、体检缓存及 `secrets.json` 中的对应密钥（`save_ssh_secret(id, "")`）。
+
+---
+
+## 8. 提交纪律与本地排障速查
+
+- **约定式提交**：统一使用 `feat:` / `fix:` / `refactor:` / `chore:` / `release:` 前缀；功能变更与纯结构重构分开提交，修复 Bug 保持最小改动。
+- **本地一键门禁（提交前必跑）**：
+  ```powershell
+  python scripts/check_standards.py; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace
+  ```
+- **数据目录与崩溃排查**：
+  - Windows 运行数据与 `crash.log`：`%LOCALAPPDATA%\frp-console-v2\`
+  - 隔离沙盒运行 E2E：`cargo test -p frp-core --test e2e -- --nocapture`（通过 `FRP_CONSOLE_DATA_DIR` 自动隔离，零干扰线上配置）
+

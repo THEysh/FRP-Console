@@ -286,17 +286,20 @@ impl FrpConsoleApp {
                                     this.open_add_proxy_for_conn(&cid_add_proxy_hdr, window, cx);
                                 }),
                             ))
-                            .child({
-                                let btn = if c.tunnel_running {
-                                    self.subtle_btn("ws-tun-toggle", "停止隧道")
-                                } else {
-                                    self.accent_btn("ws-tun-toggle", "启动隧道")
-                                };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.data.toggle_tunnel(&cid_toggle);
-                                    cx.notify();
-                                }))
-                            })
+                            .when(
+                                c.tunnel_running || !self.data.is_remote_frps_missing(&c.id),
+                                |row| {
+                                    let btn = if c.tunnel_running {
+                                        self.subtle_btn("ws-tun-toggle", "停止隧道")
+                                    } else {
+                                        self.accent_btn("ws-tun-toggle", "启动隧道")
+                                    };
+                                    row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.data.toggle_tunnel(&cid_toggle);
+                                        cx.notify();
+                                    })))
+                                },
+                            )
                             .child(self.subtle_btn("ws-recheck", "重新体检").on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.inspect_gateway_for_conn(&cid_inspect, cx);

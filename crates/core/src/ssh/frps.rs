@@ -208,7 +208,7 @@ echo "@@FRPS_UNINSTALL_OK"
     )
 }
 
-/// 控制远端 frps 服务（restart / stop / start）
+/// 控制远端 frps 服务（restart / stop / start）；若未安装或启动失败必须明确返回错误，绝不假报成功
 pub fn control_frps_over_ssh(
     conn: &ServerConnection,
     password: &str,
@@ -219,9 +219,48 @@ pub fn control_frps_over_ssh(
         _ => "restart",
     };
     let cmd = format!(
-        "SUDO=\"\"; [ \"$(id -u)\" -ne 0 ] && SUDO=\"sudo\"; $SUDO systemctl {} frps && $SUDO systemctl is-active frps || true",
-        safe_act
+        r#"SUDO=""
+if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+if ! $SUDO systemctl cat frps >/dev/null 2>&1 && [ ! -x /usr/local/bin/frps ]; then
+  echo "@@NOT_INSTALLED"
+  exit 12
+fi
+$SUDO systemctl {act} frps 2>&1
+RC=$?
+if [ "$RC" -ne 0 ]; then
+  echo "@@CTRL_FAIL:$RC"
+  exit $RC
+fi
+STATE=$($SUDO systemctl is-active frps 2>/dev/null || echo inactive)
+echo "@@CTRL_OK:$STATE"
+"#,
+        act = safe_act
     );
     let out = ssh_exec(&conn.host, conn.ssh_port, &conn.ssh_user, password, &cmd, 15)?;
-    Ok(out.stdout.lines().last().unwrap_or("ok").trim().to_string())
+    if out.stdout.contains("@@NOT_INSTALLED") {
+        anyhow::bail!("服务器尚未安装 frps 服务，请先点击「一键部署 frps」");
+    }
+    if let Some(idx) = out.stdout.find("@@CTRL_OK:") {
+        let st = out.stdout[idx + 10..]
+            .lines()
+            .next()
+            .unwrap_or("unknown")
+            .trim()
+            .to_string();
+        if matches!(safe_act, "start" | "restart") && st != "active" {
+            anyhow::bail!("frps 执行 {} 后状态为 {}（未正常运行，请查看 frps 日志）", safe_act, st);
+        }
+        return Ok(st);
+    }
+    let detail = format!("{} {}", out.stdout.trim(), out.stderr.trim())
+        .trim()
+        .to_string();
+    anyhow::bail!(
+        "{}",
+        if detail.is_empty() {
+            format!("systemctl {} frps 执行失败（退出码 {}）", safe_act, out.exit_code)
+        } else {
+            detail
+        }
+    )
 }
